@@ -63,14 +63,16 @@ class DecoderBlock(nn.Module):
         self.ln3 = nn.LayerNorm(d_model)
         self.dropout = nn.Dropout(dropout)
         
-    def forward(self, x, intents, causal_mask=None, pad_mask=None):
+    def forward(self, x, intents, causal_mask=None, pad_mask=None, bypass_cross_attn=False):
         # 1. Causal Self Attention
         attn_out, _ = self.self_attn(query=x, key=x, value=x, attn_mask=causal_mask, key_padding_mask=pad_mask, is_causal=True)
         x = self.ln1(x + self.dropout(attn_out))
         
         # 2. Cross Attention to intents (Intents don't have pad mask usually since they are fixed size)
-        attn_out, cross_attn_weights = self.cross_attn(query=x, key=intents, value=intents)
-        x = self.ln2(x + self.dropout(attn_out))
+        cross_attn_weights = None
+        if not bypass_cross_attn:
+            attn_out, cross_attn_weights = self.cross_attn(query=x, key=intents, value=intents)
+            x = self.ln2(x + self.dropout(attn_out))
         
         # 3. FFN
         ffn_out = self.ffn(x)
@@ -127,7 +129,7 @@ class IntentFormer(nn.Module):
         mask = mask.float().masked_fill(mask == 0, float('-inf')).masked_fill(mask == 1, float(0.0))
         return mask
 
-    def forward(self, context_tokens, target_tokens, context_pad_mask=None, target_pad_mask=None, override_intents=None):
+    def forward(self, context_tokens, target_tokens, context_pad_mask=None, target_pad_mask=None, override_intents=None, ablate_layer_idx=None):
         """
         context_tokens: [batch_size, context_len]
         target_tokens: [batch_size, target_len]
@@ -158,9 +160,11 @@ class IntentFormer(nn.Module):
         
         x = target_emb
         all_cross_attn_weights = []
-        for block in self.decoder_blocks:
-            x, weights = block(x, intents, causal_mask=causal_mask, pad_mask=target_pad_mask)
-            all_cross_attn_weights.append(weights)
+        for i, block in enumerate(self.decoder_blocks):
+            bypass = (ablate_layer_idx == i) if ablate_layer_idx is not None else False
+            x, weights = block(x, intents, causal_mask=causal_mask, pad_mask=target_pad_mask, bypass_cross_attn=bypass)
+            if weights is not None:
+                all_cross_attn_weights.append(weights)
             
         logits = self.lm_head(x)
         
