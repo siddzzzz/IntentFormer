@@ -51,6 +51,7 @@ def evaluate():
     total_ablated_loss = 0
     
     intent_tensors = []
+    total_attn_weights = None
     
     with torch.no_grad():
         for batch_idx, batch in enumerate(val_loader):
@@ -66,9 +67,16 @@ def evaluate():
             # Store intents to check variance
             intent_tensors.append(intents.cpu())
             
-            # 2. Shuffle Test
-            # Shuffle the K=4 intent tokens along dimension 1 (sequence length of intents)
-            shuffled_intents = intents[:, torch.randperm(intents.size(1)), :]
+            # Aggregate attention weights (attn_weights is list of [batch, target_len, num_intents])
+            avg_weights = torch.stack([w.mean(dim=(0, 1)).cpu() for w in attn_weights])
+            if total_attn_weights is None:
+                total_attn_weights = avg_weights
+            else:
+                total_attn_weights += avg_weights
+            
+            # 2. Sequence-Level Shuffle Test
+            # Shuffle the intents across the batch to test if they are sequence-specific
+            shuffled_intents = intents[torch.randperm(intents.size(0)), :, :]
             logits_shuffled, _, _ = model(context, decoder_input, override_intents=shuffled_intents)
             shuffled_loss = criterion(logits_shuffled.view(-1, vocab_size), labels.view(-1))
             total_shuffled_loss += shuffled_loss.item()
@@ -80,10 +88,7 @@ def evaluate():
             ablated_loss = criterion(logits_ablated.view(-1, vocab_size), labels.view(-1))
             total_ablated_loss += ablated_loss.item()
             
-            if batch_idx == 10:  # Just run on a subset for quick eval
-                break
-                
-    num_batches = 11  # 0 to 10 inclusive
+    num_batches = len(val_loader)
     avg_normal_loss = total_normal_loss / num_batches
     avg_shuffled_loss = total_shuffled_loss / num_batches
     avg_ablated_loss = total_ablated_loss / num_batches
@@ -107,6 +112,14 @@ def evaluate():
         print("\nSUCCESS: Shuffling intents significantly hurts perplexity!")
     else:
         print("\nFAILURE: Shuffling intents does not significantly hurt perplexity. The decoder might not be using sequence-specific intent information.")
+        
+    print("\nDecoder Cross-Attention to Intents (Average per Layer):")
+    total_attn_weights /= num_batches
+    for i in range(total_attn_weights.size(0)):
+        weights = total_attn_weights[i].tolist()
+        weights_str = ", ".join([f"Intent {j}: {w:.4f}" for j, w in enumerate(weights)])
+        print(f"Layer {i+1}: {weights_str}")
+
 
 if __name__ == "__main__":
     evaluate()
