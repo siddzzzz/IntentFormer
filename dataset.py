@@ -5,8 +5,9 @@ from transformers import AutoTokenizer
 import os
 
 class WikiTextChunkDataset(Dataset):
-    def __init__(self, encodings_tensor, context_len=128, target_len=128):
+    def __init__(self, encodings_tensor, targets_tensor=None, context_len=128, target_len=128):
         self.encodings = encodings_tensor
+        self.targets = targets_tensor
         self.context_len = context_len
         self.target_len = target_len
         self.chunk_size = context_len + target_len
@@ -25,13 +26,18 @@ class WikiTextChunkDataset(Dataset):
         decoder_input = self.encodings[start_idx + self.context_len - 1 : start_idx + self.context_len + self.target_len - 1]
         labels = self.encodings[start_idx + self.context_len : start_idx + self.context_len + self.target_len]
         
-        return {
+        item = {
             'context': context.clone().detach().long(),
             'decoder_input': decoder_input.clone().detach().long(),
             'labels': labels.clone().detach().long()
         }
+        
+        if self.targets is not None:
+            item['semantic_targets'] = self.targets[idx].clone().detach().float()
+            
+        return item
 
-def get_dataloader(split="train", batch_size=32, context_len=128, target_len=128, num_workers=0, data_dir="./data"):
+def get_dataloader(split="train", batch_size=32, context_len=128, target_len=128, num_workers=0, data_dir="./data", target_type=None):
     print(f"Loading {split} dataset...")
     
     os.makedirs(data_dir, exist_ok=True)
@@ -55,12 +61,17 @@ def get_dataloader(split="train", batch_size=32, context_len=128, target_len=128
         for ids in tokenized_datasets['input_ids']:
             all_input_ids.extend(ids)
             
-        # Convert to a PyTorch tensor (int32 is enough for gpt2 vocab, and MUCH faster/smaller to load than a list)
         encodings_tensor = torch.tensor(all_input_ids, dtype=torch.int32)
         
         print(f"Saving tokenized dataset to {cache_path}...")
         torch.save(encodings_tensor, cache_path)
     
-    pytorch_dataset = WikiTextChunkDataset(encodings_tensor, context_len, target_len)
+    targets_tensor = None
+    if target_type == "semantic":
+        targets_path = os.path.join(data_dir, f"tokenized_{split}_targets.pt")
+        print(f"Loading semantic targets from {targets_path}...")
+        targets_tensor = torch.load(targets_path)
+        
+    pytorch_dataset = WikiTextChunkDataset(encodings_tensor, targets_tensor, context_len, target_len)
     
     return DataLoader(pytorch_dataset, batch_size=batch_size, shuffle=(split=="train"), num_workers=num_workers), tokenizer.vocab_size
