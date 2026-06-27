@@ -14,6 +14,13 @@ def train():
     parser.add_argument("--resume", type=str, default=None, help="Path to checkpoint to resume from (e.g. ./checkpoints/best_model.pt)")
     parser.add_argument("--epochs", type=int, default=3, help="Number of epochs to train")
     parser.add_argument("--batch_size", type=int, default=64, help="Batch size")
+    parser.add_argument("--log_interval", type=int, default=10, help="Log interval in steps")
+    parser.add_argument("--d_model", type=int, default=256, help="Hidden dimension")
+    parser.add_argument("--planner_layers", type=int, default=2, help="Number of planner layers")
+    parser.add_argument("--decoder_layers", type=int, default=4, help="Number of decoder layers")
+    parser.add_argument("--num_heads", type=int, default=8, help="Number of attention heads")
+    parser.add_argument("--d_ff", type=int, default=1024, help="Feedforward dimension")
+    parser.add_argument("--num_intents", type=int, default=4, help="Number of intent tokens")
     args = parser.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -41,12 +48,13 @@ def train():
     # Initialize model
     model = IntentFormer(
         vocab_size=vocab_size, 
-        d_model=256, 
-        num_intents=4, 
-        planner_layers=2, 
-        decoder_layers=4, 
-        num_heads=8, 
-        d_ff=1024
+        d_model=args.d_model, 
+        num_intents=args.num_intents, 
+        planner_layers=args.planner_layers, 
+        decoder_layers=args.decoder_layers, 
+        num_heads=args.num_heads, 
+        d_ff=args.d_ff,
+        tie_weights=True
     ).to(device)
     
     print(f"Model parameters: {sum(p.numel() for p in model.parameters() if p.requires_grad)/1e6:.2f}M")
@@ -75,11 +83,18 @@ def train():
                     metrics_history = json.load(f)
         else:
             print(f"WARNING: Checkpoint {args.resume} not found. Starting from scratch.")
+            
+    # Wrap model in DataParallel for multi-GPU training
+    if torch.cuda.device_count() > 1:
+        print(f"Automatically detected and utilizing {torch.cuda.device_count()} GPUs!")
+        model = nn.DataParallel(model)
     
     for epoch in range(start_epoch, epochs):
         model.train()
         total_loss = 0
         start_time = time.time()
+        
+        step_start_time = time.time()
         
         for batch_idx, batch in enumerate(train_loader):
             context = batch['context'].to(device)
@@ -104,8 +119,10 @@ def train():
             
             total_loss += loss.item()
             
-            if batch_idx % 10 == 0:
-                print(f"Epoch {epoch+1} | Batch {batch_idx}/{len(train_loader)} | Loss: {loss.item():.4f}")
+            if batch_idx > 0 and batch_idx % args.log_interval == 0:
+                step_time = time.time() - step_start_time
+                print(f"Epoch {epoch+1} | Batch {batch_idx}/{len(train_loader)} | Loss: {loss.item():.4f} | Time for {args.log_interval} steps: {step_time:.2f}s")
+                step_start_time = time.time()
                 
         avg_train_loss = total_loss / len(train_loader)
         
@@ -139,10 +156,11 @@ def train():
         with open(metrics_file, 'w') as f:
             json.dump(metrics_history, f, indent=4)
         
-        # Save epoch checkpoint
+        # Save epoch checkpoint (save unwrapped model state)
+        model_to_save = model.module if hasattr(model, 'module') else model
         checkpoint_state = {
             'epoch': epoch + 1,
-            'model_state_dict': model.state_dict(),
+            'model_state_dict': model_to_save.state_dict(),
             'optimizer_state_dict': optimizer.state_dict(),
             'best_val_loss': best_val_loss
         }

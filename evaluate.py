@@ -37,6 +37,10 @@ def evaluate():
         else:
             model.load_state_dict(checkpoint)
         print(f"Loaded checkpoint from {args.checkpoint}")
+        
+    if torch.cuda.device_count() > 1:
+        print(f"Using {torch.cuda.device_count()} GPUs for evaluation!")
+        model = nn.DataParallel(model)
     
     model.eval()
     criterion = nn.CrossEntropyLoss()
