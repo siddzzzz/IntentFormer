@@ -81,7 +81,7 @@ class DecoderBlock(nn.Module):
 class IntentFormer(nn.Module):
     def __init__(self, vocab_size, d_model=256, num_intents=4, 
                  planner_layers=2, decoder_layers=4, num_heads=8, 
-                 d_ff=1024, max_len=512, dropout=0.1):
+                 d_ff=1024, max_len=512, dropout=0.1, tie_weights=True):
         super().__init__()
         self.d_model = d_model
         
@@ -104,7 +104,23 @@ class IntentFormer(nn.Module):
         ])
         
         # Output head
-        self.lm_head = nn.Linear(d_model, vocab_size)
+        self.lm_head = nn.Linear(d_model, vocab_size, bias=False)
+        
+        if tie_weights:
+            self.lm_head.weight = self.embedding.weight
+            
+        self.apply(self._init_weights)
+        
+    def _init_weights(self, module):
+        if isinstance(module, nn.Linear):
+            torch.nn.init.normal_(module.weight, mean=0.0, std=0.02)
+            if module.bias is not None:
+                torch.nn.init.zeros_(module.bias)
+        elif isinstance(module, nn.Embedding):
+            torch.nn.init.normal_(module.weight, mean=0.0, std=0.02)
+        elif isinstance(module, nn.LayerNorm):
+            torch.nn.init.zeros_(module.bias)
+            torch.nn.init.ones_(module.weight)
         
     def generate_square_subsequent_mask(self, sz):
         mask = (torch.triu(torch.ones(sz, sz)) == 1).transpose(0, 1)
