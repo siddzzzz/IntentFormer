@@ -104,7 +104,7 @@ def train():
             
             optimizer.zero_grad()
             
-            logits, _, pred_futures = model(context, decoder_input)
+            logits, _, pred_futures, _ = model(context, decoder_input)
             
             # LM Loss
             logits_flat = logits.view(-1, vocab_size)
@@ -166,7 +166,7 @@ def train():
                 labels = batch['labels'].to(device)
                 semantic_targets = batch['semantic_targets'].to(device)
                 
-                logits, _, pred_futures = model(context, decoder_input)
+                logits, _, pred_futures, _ = model(context, decoder_input)
                 
                 logits_flat = logits.view(-1, vocab_size)
                 labels_flat = labels.view(-1)

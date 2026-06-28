@@ -157,7 +157,8 @@ class IntentFormerV2(nn.Module):
             
         logits = self.lm_head(x)
         
-        return logits, intents, predicted_futures
+        # x is [batch, target_len, d_model] — the decoder's final hidden states
+        return logits, intents, predicted_futures, x
 
 # --- V2 Semantic Target Encoder ---
 class PlannerTargetEncoder(nn.Module):
