@@ -4,3 +4,5 @@ checkpoints
 .agents/
 *.zip
 kaggle_run/
+diagnostics/
+zip/
