@@ -1,8 +1,1 @@
-data/
-*__pycache__
-checkpoints
 .agents/
-*.zip
-kaggle_run/
-diagnostics/
-zip/
