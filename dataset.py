@@ -37,11 +37,11 @@ class WikiTextChunkDataset(Dataset):
             
         return item
 
-def get_dataloader(split="train", batch_size=32, context_len=128, target_len=128, num_workers=0, data_dir="./data", target_type=None):
+def get_dataloader(split="train", batch_size=32, context_len=128, target_len=128, num_workers=0, data_dir="./data", target_type=None, prefix="tokenized"):
     print(f"Loading {split} dataset...")
     
     os.makedirs(data_dir, exist_ok=True)
-    cache_path = os.path.join(data_dir, f"tokenized_{split}_tensor.pt")
+    cache_path = os.path.join(data_dir, f"{prefix}_{split}_tensor.pt")
     
     tokenizer = AutoTokenizer.from_pretrained("gpt2")
     
@@ -49,8 +49,9 @@ def get_dataloader(split="train", batch_size=32, context_len=128, target_len=128
         print(f"Loading cached tokenized dataset from {cache_path}...")
         encodings_tensor = torch.load(cache_path)
     else:
-        print(f"Downloading and tokenizing {split} dataset...")
-        dataset = load_dataset("wikitext", "wikitext-103-raw-v1", split=split)
+        dataset_name = "wikitext-2-raw-v1" if prefix == "wikitext2" else "wikitext-103-raw-v1"
+        print(f"Downloading and tokenizing {split} dataset ({dataset_name})...")
+        dataset = load_dataset("wikitext", dataset_name, split=split)
         
         def tokenize_function(examples):
             return tokenizer(examples["text"])
