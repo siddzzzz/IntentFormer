@@ -1,1 +1,4 @@
 .agents/
+data/
+checkpoints/
+*__pycache__
