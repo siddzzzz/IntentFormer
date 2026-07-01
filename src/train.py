@@ -1,0 +1,323 @@
+import os
+import math
+import glob
+import json
+import random
+import argparse
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from src.data import get_dataloaders
+from src.model import BaselineTransformer, IntentFormer
+
+def set_seed(seed=42):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+def evaluate(model, dataloader, device, model_type, prompt_len):
+    model.eval()
+    total_loss_lm = 0.0
+    total_loss_goal = 0.0
+    total_cos_sim = 0.0
+    total_tokens = 0
+    total_batches = 0
+    
+    criterion = nn.CrossEntropyLoss(ignore_index=-100)
+    
+    with torch.no_grad():
+        for batch in dataloader:
+            input_ids = batch["input_ids"].to(device)
+            labels = batch["labels"].to(device)
+            
+            if model_type == "intentformer":
+                # In validation/test, we perform forward pass which does the predicted goal loop
+                logits, aux_outputs = model(input_ids)
+                
+                # Language modeling loss on response tokens
+                loss_lm = criterion(logits.view(-1, logits.size(-1)), labels.view(-1))
+                
+                # Goal prediction loss
+                pred_goal = aux_outputs["predicted_goal"]
+                tgt_goal = aux_outputs["target_goal"]
+                loss_goal = F.mse_loss(pred_goal, tgt_goal)
+                
+                # Goal cosine similarity
+                cos_sim = F.cosine_similarity(pred_goal, tgt_goal).mean().item()
+                
+                total_loss_goal += loss_goal.item()
+                total_cos_sim += cos_sim
+            else:
+                logits, _ = model(input_ids)
+                loss_lm = criterion(logits.view(-1, logits.size(-1)), labels.view(-1))
+                
+            total_loss_lm += loss_lm.item()
+            total_batches += 1
+            
+    avg_loss_lm = total_loss_lm / total_batches
+    perplexity = math.exp(min(avg_loss_lm, 100)) # Avoid overflow
+    
+    metrics = {
+        "loss_lm": avg_loss_lm,
+        "perplexity": perplexity
+    }
+    
+    if model_type == "intentformer":
+        metrics["loss_goal"] = total_loss_goal / total_batches
+        metrics["goal_cos_sim"] = total_cos_sim / total_batches
+        
+    return metrics
+
+def clean_old_checkpoints(checkpoint_dir, model_type, current_epoch):
+    """
+    Keep only the last 2 epoch checkpoints, deleting older ones.
+    Best and latest checkpoints are managed separately.
+    """
+    pattern = os.path.join(checkpoint_dir, f"{model_type}_epoch_*.pt")
+    checkpoints = glob.glob(pattern)
+    
+    for ckpt in checkpoints:
+        try:
+            # Extract epoch number from filename
+            filename = os.path.basename(ckpt)
+            parts = filename.split('_')
+            epoch_num = int(parts[-1].split('.')[0])
+            
+            # Delete if it is older than current_epoch - 1
+            if epoch_num < current_epoch - 1:
+                os.remove(ckpt)
+                print(f"Deleted old checkpoint: {ckpt}")
+        except ValueError:
+            pass
+
+def main():
+    parser = argparse.ArgumentParser(description="Train Baseline Transformer vs IntentFormer")
+    parser.add_argument("--model_type", type=str, default="intentformer", choices=["baseline", "intentformer"])
+    parser.add_argument("--epochs", type=int, default=10)
+    parser.add_argument("--batch_size", type=int, default=16)
+    parser.add_argument("--lr", type=float, default=3e-4)
+    parser.add_argument("--seq_len", type=int, default=256)
+    parser.add_argument("--prompt_len", type=int, default=128)
+    parser.add_argument("--decay_horizon", type=int, default=128)
+    parser.add_argument("--lambda_goal", type=float, default=1.0)
+    parser.add_argument("--checkpoint_dir", type=str, default="checkpoints")
+    parser.add_argument("--resume", type=str, default=None)
+    parser.add_argument("--seed", type=int, default=42)
+    args = parser.parse_args()
+    
+    set_seed(args.seed)
+    os.makedirs(args.checkpoint_dir, exist_ok=True)
+    
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"Using device: {device}")
+    
+    # Load dataloaders
+    print("Preparing dataloaders...")
+    dataloaders, vocab_size = get_dataloaders(
+        batch_size=args.batch_size, 
+        seq_len=args.seq_len, 
+        prompt_len=args.prompt_len
+    )
+    
+    # Build model
+    if args.model_type == "baseline":
+        print("Building Baseline Transformer...")
+        model = BaselineTransformer(
+            vocab_size=vocab_size,
+            d_model=256,
+            n_heads=8,
+            seq_len=args.seq_len,
+            n_layers=6,
+            dropout=0.1
+        )
+    else:
+        print("Building IntentFormer...")
+        model = IntentFormer(
+            vocab_size=vocab_size,
+            d_model=256,
+            n_heads=8,
+            seq_len=args.seq_len,
+            prompt_len=args.prompt_len,
+            decay_horizon=args.decay_horizon,
+            n_layers=6,
+            dropout=0.1
+        )
+        
+    model = model.to(device)
+    
+    # Optimizer
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.01)
+    
+    # Criterion
+    criterion = nn.CrossEntropyLoss(ignore_index=-100)
+    
+    # Resume training
+    start_epoch = 1
+    global_step = 0
+    best_val_loss = float("inf")
+    
+    # Initialize metrics history
+    metrics_path = os.path.join(args.checkpoint_dir, f"{args.model_type}_metrics.json")
+    if args.resume and os.path.exists(metrics_path):
+        try:
+            with open(metrics_path, "r") as f:
+                metrics_history = json.load(f)
+            print(f"Loaded existing metrics history from {metrics_path}")
+        except Exception as e:
+            print(f"Failed to load metrics history: {e}. Starting fresh history.")
+            metrics_history = []
+    else:
+        metrics_history = []
+        
+    if args.resume:
+        if os.path.isfile(args.resume):
+            print(f"Resuming training from checkpoint: {args.resume}")
+            checkpoint = torch.load(args.resume, map_location=device, weights_only=False)
+            model.load_state_dict(checkpoint["model_state_dict"])
+            optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
+            start_epoch = checkpoint["epoch"] + 1
+            global_step = checkpoint.get("global_step", 0)
+            best_val_loss = checkpoint.get("best_val_loss", float("inf"))
+            
+            # Load RNG states
+            if "rng_state" in checkpoint:
+                torch.set_rng_state(checkpoint["rng_state"].cpu())
+            if "cuda_rng_state" in checkpoint and torch.cuda.is_available():
+                torch.cuda.set_rng_state_all([s.cpu() for s in checkpoint["cuda_rng_state"]])
+                
+            print(f"Loaded checkpoint successfully. Resuming at epoch {start_epoch}")
+        else:
+            print(f"No checkpoint found at {args.resume}. Starting from scratch.")
+            
+    print(f"Total trainable parameters: {sum(p.numel() for p in model.parameters() if p.requires_grad):,}")
+    
+    for epoch in range(start_epoch, args.epochs + 1):
+        model.train()
+        epoch_loss_lm = 0.0
+        epoch_loss_goal = 0.0
+        epoch_batches = 0
+        
+        print(f"\n--- Epoch {epoch}/{args.epochs} ---")
+        
+        for batch_idx, batch in enumerate(dataloaders["train"]):
+            input_ids = batch["input_ids"].to(device)
+            labels = batch["labels"].to(device)
+            
+            optimizer.zero_grad()
+            
+            if args.model_type == "intentformer":
+                logits, aux_outputs = model(input_ids)
+                
+                # Language modeling loss on response tokens
+                loss_lm = criterion(logits.view(-1, logits.size(-1)), labels.view(-1))
+                
+                # Goal prediction loss
+                pred_goal = aux_outputs["predicted_goal"]
+                tgt_goal = aux_outputs["target_goal"]
+                loss_goal = F.mse_loss(pred_goal, tgt_goal)
+                
+                # Joint loss
+                loss = loss_lm + args.lambda_goal * loss_goal
+                
+                epoch_loss_goal += loss_goal.item()
+            else:
+                logits, _ = model(input_ids)
+                loss_lm = criterion(logits.view(-1, logits.size(-1)), labels.view(-1))
+                loss = loss_lm
+                
+            loss.backward()
+            
+            # Gradient clipping
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            
+            optimizer.step()
+            
+            epoch_loss_lm += loss_lm.item()
+            epoch_batches += 1
+            global_step += 1
+            
+            # Log interval: print training status every 50 batches
+            if batch_idx % 10 == 0:
+                log_str = f"Batch {batch_idx}/{len(dataloaders['train'])} | LM Loss: {loss_lm.item():.4f}"
+                if args.model_type == "intentformer":
+                    log_str += f" | Goal Loss: {loss_goal.item():.4f} | Total Loss: {loss.item():.4f}"
+                print(log_str)
+                
+        # Epoch metrics
+        avg_train_loss_lm = epoch_loss_lm / epoch_batches
+        train_ppl = math.exp(min(avg_train_loss_lm, 100))
+        
+        print(f"Training Epoch {epoch} finished. Average LM Loss: {avg_train_loss_lm:.4f} | Perplexity: {train_ppl:.2f}")
+        if args.model_type == "intentformer":
+            print(f"Average Train Goal Loss: {epoch_loss_goal / epoch_batches:.4f}")
+            
+        # Validation evaluation
+        print("Evaluating on validation split...")
+        val_metrics = evaluate(model, dataloaders["val"], device, args.model_type, args.prompt_len)
+        
+        val_loss_lm = val_metrics["loss_lm"]
+        val_ppl = val_metrics["perplexity"]
+        
+        log_str = f"Validation Results | LM Loss: {val_loss_lm:.4f} | Perplexity: {val_ppl:.2f}"
+        if args.model_type == "intentformer":
+            log_str += f" | Goal Loss: {val_metrics['loss_goal']:.4f} | Goal CosSim: {val_metrics['goal_cos_sim']:.4f}"
+        print(log_str)
+        
+        # Save epoch metrics in history
+        epoch_metrics = {
+            "epoch": epoch,
+            "global_step": global_step,
+            "train_loss_lm": avg_train_loss_lm,
+            "train_perplexity": train_ppl,
+            "val_loss_lm": val_loss_lm,
+            "val_perplexity": val_ppl
+        }
+        if args.model_type == "intentformer":
+            epoch_metrics["train_loss_goal"] = epoch_loss_goal / epoch_batches
+            epoch_metrics["val_loss_goal"] = val_metrics["loss_goal"]
+            epoch_metrics["val_goal_cos_sim"] = val_metrics["goal_cos_sim"]
+            
+        metrics_history.append(epoch_metrics)
+        
+        # Save metrics to JSON file
+        with open(metrics_path, "w") as f:
+            json.dump(metrics_history, f, indent=4)
+        print(f"Saved metrics history to {metrics_path}")
+        
+        # Checkpointing
+        checkpoint_state = {
+            "epoch": epoch,
+            "global_step": global_step,
+            "model_state_dict": model.state_dict(),
+            "optimizer_state_dict": optimizer.state_dict(),
+            "best_val_loss": best_val_loss,
+            "rng_state": torch.get_rng_state(),
+        }
+        if torch.cuda.is_available():
+            checkpoint_state["cuda_rng_state"] = torch.cuda.get_rng_state_all()
+            
+        # Save latest
+        latest_path = os.path.join(args.checkpoint_dir, f"{args.model_type}_latest.pt")
+        torch.save(checkpoint_state, latest_path)
+        
+        # Save epoch checkpoint
+        epoch_path = os.path.join(args.checkpoint_dir, f"{args.model_type}_epoch_{epoch}.pt")
+        torch.save(checkpoint_state, epoch_path)
+        print(f"Saved checkpoint: {epoch_path}")
+        
+        # Clean up older epoch checkpoints
+        clean_old_checkpoints(args.checkpoint_dir, args.model_type, epoch)
+        
+        # Save best if validation loss improved
+        if val_loss_lm < best_val_loss:
+            best_val_loss = val_loss_lm
+            checkpoint_state["best_val_loss"] = best_val_loss
+            best_path = os.path.join(args.checkpoint_dir, f"{args.model_type}_best.pt")
+            torch.save(checkpoint_state, best_path)
+            print(f"New best validation loss! Saved best checkpoint to {best_path}")
+
+if __name__ == "__main__":
+    main()
