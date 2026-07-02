@@ -128,8 +128,8 @@ def generate_intentformer(model, prompt_ids, max_gen_len, temperature, top_k, re
 def main():
     parser = argparse.ArgumentParser(description="Generate text using Baseline vs IntentFormer")
     parser.add_argument("--prompt", type=str, default="The future of artificial intelligence in scientific research is")
-    parser.add_argument("--baseline_ckpt", type=str, default="checkpoints/baseline_best.pt")
-    parser.add_argument("--intentformer_ckpt", type=str, default="checkpoints/intentformer_best.pt")
+    parser.add_argument("--baseline_ckpt", type=str, default="checkpoints/baseline/best.pt")
+    parser.add_argument("--intentformer_ckpt", type=str, default="checkpoints/intentformer/best.pt")
     parser.add_argument("--max_len", type=int, default=128)
     parser.add_argument("--repetition_penalty", type=float, default=1.2)
     parser.add_argument("--temperature", type=float, default=0.7)
@@ -180,9 +180,11 @@ def main():
         ckpt = torch.load(args.intentformer_ckpt, map_location=device, weights_only=False)
         vocab_size = ckpt["model_state_dict"]["wte.weight"].shape[0]
         
+        use_gating = ckpt.get("use_gating", False)
         intentformer = IntentFormer(
             vocab_size=vocab_size, d_model=256, n_heads=8, 
-            seq_len=256, prompt_len=128, decay_horizon=128, n_layers=6
+            seq_len=256, prompt_len=128, decay_horizon=128, n_layers=6,
+            use_gating=use_gating
         )
         intentformer.load_state_dict(ckpt["model_state_dict"])
         intentformer = intentformer.to(device)
