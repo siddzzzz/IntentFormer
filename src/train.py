@@ -71,17 +71,17 @@ def evaluate(model, dataloader, device, model_type, prompt_len):
         
     return metrics
 
-def clean_old_checkpoints(checkpoint_dir, model_type, current_epoch):
+def clean_old_checkpoints(run_dir, current_epoch):
     """
     Keep only the last 2 epoch checkpoints, deleting older ones.
     Best and latest checkpoints are managed separately.
     """
-    pattern = os.path.join(checkpoint_dir, f"{model_type}_epoch_*.pt")
+    pattern = os.path.join(run_dir, "epoch_*.pt")
     checkpoints = glob.glob(pattern)
     
     for ckpt in checkpoints:
         try:
-            # Extract epoch number from filename
+            # Extract epoch number from filename (e.g. "epoch_X.pt")
             filename = os.path.basename(ckpt)
             parts = filename.split('_')
             epoch_num = int(parts[-1].split('.')[0])
@@ -104,12 +104,17 @@ def main():
     parser.add_argument("--decay_horizon", type=int, default=128)
     parser.add_argument("--lambda_goal", type=float, default=1.0)
     parser.add_argument("--checkpoint_dir", type=str, default="checkpoints")
+    parser.add_argument("--run_name", type=str, default=None)
     parser.add_argument("--resume", type=str, default=None)
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
     
+    if args.run_name is None:
+        args.run_name = args.model_type
+        
+    run_dir = os.path.join(args.checkpoint_dir, args.run_name)
     set_seed(args.seed)
-    os.makedirs(args.checkpoint_dir, exist_ok=True)
+    os.makedirs(run_dir, exist_ok=True)
     
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Using device: {device}")
@@ -160,7 +165,7 @@ def main():
     best_val_loss = float("inf")
     
     # Initialize metrics history
-    metrics_path = os.path.join(args.checkpoint_dir, f"{args.model_type}_metrics.json")
+    metrics_path = os.path.join(run_dir, "metrics.json")
     if args.resume and os.path.exists(metrics_path):
         try:
             with open(metrics_path, "r") as f:
@@ -300,22 +305,22 @@ def main():
             checkpoint_state["cuda_rng_state"] = torch.cuda.get_rng_state_all()
             
         # Save latest
-        latest_path = os.path.join(args.checkpoint_dir, f"{args.model_type}_latest.pt")
+        latest_path = os.path.join(run_dir, "latest.pt")
         torch.save(checkpoint_state, latest_path)
         
         # Save epoch checkpoint
-        epoch_path = os.path.join(args.checkpoint_dir, f"{args.model_type}_epoch_{epoch}.pt")
+        epoch_path = os.path.join(run_dir, f"epoch_{epoch}.pt")
         torch.save(checkpoint_state, epoch_path)
         print(f"Saved checkpoint: {epoch_path}")
         
         # Clean up older epoch checkpoints
-        clean_old_checkpoints(args.checkpoint_dir, args.model_type, epoch)
+        clean_old_checkpoints(run_dir, epoch)
         
         # Save best if validation loss improved
         if val_loss_lm < best_val_loss:
             best_val_loss = val_loss_lm
             checkpoint_state["best_val_loss"] = best_val_loss
-            best_path = os.path.join(args.checkpoint_dir, f"{args.model_type}_best.pt")
+            best_path = os.path.join(run_dir, "best.pt")
             torch.save(checkpoint_state, best_path)
             print(f"New best validation loss! Saved best checkpoint to {best_path}")
 
