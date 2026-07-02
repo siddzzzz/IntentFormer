@@ -13,10 +13,10 @@ class CausalSelfAttention(nn.Module):
         self.seq_len = seq_len
         
         # Projections
-        self.q_proj = nn.Linear(d_model, d_model, bias=True)
-        self.k_proj = nn.Linear(d_model, d_model, bias=True)
-        self.v_proj = nn.Linear(d_model, d_model, bias=True)
-        self.out_proj = nn.Linear(d_model, d_model, bias=True)
+        self.q_proj = nn.Linear(d_model, d_model, bias=False)
+        self.k_proj = nn.Linear(d_model, d_model, bias=False)
+        self.v_proj = nn.Linear(d_model, d_model, bias=False)
+        self.out_proj = nn.Linear(d_model, d_model, bias=False)
         
         self.attn_dropout = nn.Dropout(dropout)
         self.resid_dropout = nn.Dropout(dropout)
@@ -67,15 +67,15 @@ class IntentGuidedSelfAttention(nn.Module):
         self.decay_horizon = decay_horizon
         
         # Standard projections
-        self.q_proj = nn.Linear(d_model, d_model, bias=True)
-        self.k_proj = nn.Linear(d_model, d_model, bias=True)
-        self.v_proj = nn.Linear(d_model, d_model, bias=True)
-        self.out_proj = nn.Linear(d_model, d_model, bias=True)
+        self.q_proj = nn.Linear(d_model, d_model, bias=False)
+        self.k_proj = nn.Linear(d_model, d_model, bias=False)
+        self.v_proj = nn.Linear(d_model, d_model, bias=False)
+        self.out_proj = nn.Linear(d_model, d_model, bias=False)
         
         # Goal projections (specialized subspace)
-        self.k_goal_proj = nn.Linear(d_model, d_model, bias=True)
-        self.v_goal_proj = nn.Linear(d_model, d_model, bias=True)
-        
+        self.k_goal_proj = nn.Linear(d_model, d_model, bias=False)
+        self.v_goal_proj = nn.Linear(d_model, d_model, bias=False)
+            
         self.attn_dropout = nn.Dropout(dropout)
         self.resid_dropout = nn.Dropout(dropout)
         
@@ -132,7 +132,6 @@ class IntentGuidedSelfAttention(nn.Module):
             
             # Apply decay scaling gamma
             s_goal = s_goal * self.gamma[:, :, :N, :]
-            
             # Apply goal mask (disable goal for prompt indices)
             s_goal = s_goal + self.goal_mask[:, :, :N, :]
             
@@ -248,6 +247,11 @@ class BaselineTransformer(nn.Module):
         # Apply custom initialization
         self.apply(self._init_weights)
         
+        # Apply special scaled initialization to the residual projections, per GPT-2 paper
+        for pn, p in self.named_parameters():
+            if pn.endswith('out_proj.weight') or pn.endswith('c_proj.weight'):
+                nn.init.normal_(p, mean=0.0, std=0.02 / math.sqrt(2 * n_layers))
+        
     def _init_weights(self, module):
         if isinstance(module, nn.Linear):
             nn.init.normal_(module.weight, mean=0.0, std=0.02)
@@ -311,6 +315,11 @@ class IntentFormer(nn.Module):
         # Apply custom initialization
         self.apply(self._init_weights)
         
+        # Apply special scaled initialization to the residual projections, per GPT-2 paper
+        for pn, p in self.named_parameters():
+            if pn.endswith('out_proj.weight') or pn.endswith('c_proj.weight'):
+                nn.init.normal_(p, mean=0.0, std=0.02 / math.sqrt(2 * n_layers))
+        
     def _init_weights(self, module):
         if isinstance(module, nn.Linear):
             nn.init.normal_(module.weight, mean=0.0, std=0.02)
@@ -343,21 +352,20 @@ class IntentFormer(nn.Module):
             
         x = self.ln_f(x)
         
-        # Extract last hidden state of prompt
-        # shape: (B, d_model)
-        h_prompt_end = x[:, -1, :]
+        # Mean-pool over all prompt tokens
+        h_prompt_pool = x.mean(dim=1) # (B, d_model)
         
         # Predict goal vector
-        predicted_goal = self.goal_predictor(h_prompt_end)
+        predicted_goal = self.goal_predictor(h_prompt_pool)
         return predicted_goal
         
     def forward(self, input_ids, attention_mask=None, goal=None):
         """
         Runs the full sequence using the given goal vector for response tokens.
         If goal is not provided, this runs in training mode:
-          1. Runs prompt-only to predict the goal vector
-          2. Runs the full sequence using the predicted goal vector
-          3. Extracts the final sequence representation as the target goal
+          1. Runs a baseline pass without goal conditioning to objectively extract
+             target goal and prompt states (removing the feedback loop).
+          2. Runs a second pass using the predicted goal vector.
         Args:
             input_ids: (B, N) where N is full sequence length
             goal: (B, d_model) or None
@@ -367,13 +375,21 @@ class IntentFormer(nn.Module):
         
         # In training mode, goal is not provided beforehand. We perform the two-pass forward.
         if goal is None:
-            # 1. Predict goal using the prompt portion (first prompt_len tokens)
-            prompt_ids = input_ids[:, :self.prompt_len]
-            predicted_goal = self.forward_prompt_only(prompt_ids)
+            # Pass 1: Baseline pass on full sequence (no goal nudge)
+            # This allows extracting the natural completion target and prompt states
+            logits_causal, x_causal = self.forward_with_goal(input_ids, goal=None)
             
-            # 2. Run full pass using the predicted goal
-            # This makes gradients flow back through predicted_goal to both the prompt representation and goal predictor
-            logits, target_goal = self.forward_with_goal(input_ids, predicted_goal)
+            # Mean-pool over prompt tokens (first prompt_len tokens)
+            h_prompt_pool = x_causal[:, :self.prompt_len, :].mean(dim=1) # (B, d_model)
+            
+            # Extract final layer state of the sequence's last token (detached target goal)
+            target_goal = x_causal[:, -1, :].detach()
+            
+            # Predict the goal from the pooled prompt representation
+            predicted_goal = self.goal_predictor(h_prompt_pool)
+            
+            # Pass 2: Goal-conditioned pass on full sequence using the predicted goal
+            logits, _ = self.forward_with_goal(input_ids, goal=predicted_goal)
             
             return logits, {
                 "predicted_goal": predicted_goal,
@@ -387,6 +403,7 @@ class IntentFormer(nn.Module):
     def forward_with_goal(self, input_ids, goal):
         """
         Forwards the input ids with a specific goal vector.
+        Returns the output logits and the final layer hidden states (prior to lm_head).
         """
         B, N = input_ids.shape
         device = input_ids.device
@@ -402,10 +419,7 @@ class IntentFormer(nn.Module):
         x = self.ln_f(x)
         logits = self.lm_head(x)
         
-        # Target goal is the representation of the final token (detached)
-        target_goal = x[:, -1, :].detach()
-        
-        return logits, target_goal
+        return logits, x
 
 
 if __name__ == "__main__":
