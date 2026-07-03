@@ -3,3 +3,5 @@ data/
 checkpoints/
 *__pycache__
 diagnostics/
+*.zip
+data_1/
