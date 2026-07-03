@@ -1,10 +1,11 @@
 import os
 import urllib.request
+import zipfile
 import torch
 from torch.utils.data import Dataset, DataLoader
 import tiktoken
 
-class WikiText2Dataset(Dataset):
+class WikiTextDataset(Dataset):
     def __init__(self, token_ids, seq_len=256, prompt_len=128):
         """
         Args:
@@ -51,6 +52,7 @@ class WikiText2Dataset(Dataset):
         }
 
 def download_file(url, dest_path):
+    import ssl
     print(f"Downloading {url} to {dest_path}...")
     os.makedirs(os.path.dirname(dest_path), exist_ok=True)
     
@@ -59,21 +61,16 @@ def download_file(url, dest_path):
         url, 
         headers={'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'}
     )
-    with urllib.request.urlopen(req) as response, open(dest_path, 'wb') as out_file:
+    context = ssl._create_unverified_context()
+    with urllib.request.urlopen(req, context=context) as response, open(dest_path, 'wb') as out_file:
         out_file.write(response.read())
     print("Download completed.")
 
-def get_or_prepare_data(data_dir="data", seq_len=256, prompt_len=128):
+def get_or_prepare_data(data_dir="data", dataset_name="wikitext-103", seq_len=256, prompt_len=128):
     raw_dir = os.path.join(data_dir, "raw")
-    cached_dir = os.path.join(data_dir, "cached")
+    cached_dir = os.path.join(data_dir, "cached", dataset_name)
     os.makedirs(raw_dir, exist_ok=True)
     os.makedirs(cached_dir, exist_ok=True)
-    
-    urls = {
-        "train": "https://raw.githubusercontent.com/pytorch/examples/main/word_language_model/data/wikitext-2/train.txt",
-        "val": "https://raw.githubusercontent.com/pytorch/examples/main/word_language_model/data/wikitext-2/valid.txt",
-        "test": "https://raw.githubusercontent.com/pytorch/examples/main/word_language_model/data/wikitext-2/test.txt"
-    }
     
     splits = ["train", "val", "test"]
     tokenized_data = {}
@@ -81,52 +78,98 @@ def get_or_prepare_data(data_dir="data", seq_len=256, prompt_len=128):
     # Initialize tiktoken GPT-2 encoder
     enc = tiktoken.get_encoding("gpt2")
     
-    for split in splits:
-        raw_path = os.path.join(raw_dir, f"{split}.txt")
-        cached_path = os.path.join(cached_dir, f"{split}.pt")
+    if dataset_name == "wikitext-2":
+        urls = {
+            "train": "https://raw.githubusercontent.com/pytorch/examples/main/word_language_model/data/wikitext-2/train.txt",
+            "val": "https://raw.githubusercontent.com/pytorch/examples/main/word_language_model/data/wikitext-2/valid.txt",
+            "test": "https://raw.githubusercontent.com/pytorch/examples/main/word_language_model/data/wikitext-2/test.txt"
+        }
+        for split in splits:
+            raw_path = os.path.join(raw_dir, f"wikitext-2-{split}.txt")
+            cached_path = os.path.join(cached_dir, f"{split}.pt")
+            
+            if not os.path.exists(cached_path):
+                if not os.path.exists(raw_path):
+                    download_file(urls[split], raw_path)
+                
+                print(f"Tokenizing {split} split for wikitext-2...")
+                with open(raw_path, 'r', encoding='utf-8') as f:
+                    text = f.read()
+                
+                # Encode text
+                ids = enc.encode(text)
+                ids_tensor = torch.tensor(ids, dtype=torch.long)
+                
+                # Save token ids
+                torch.save(ids_tensor, cached_path)
+                print(f"Saved cached tokens to {cached_path} (Total tokens: {len(ids_tensor)})")
+                tokenized_data[split] = ids_tensor
+            else:
+                print(f"Loading cached tokens for {split} split...")
+                tokenized_data[split] = torch.load(cached_path, weights_only=True)
+                
+    elif dataset_name == "wikitext-103":
+        from datasets import load_dataset
         
-        if not os.path.exists(cached_path):
-            if not os.path.exists(raw_path):
-                download_file(urls[split], raw_path)
+        hf_split_mapping = {
+            "train": "train",
+            "val": "validation",
+            "test": "test"
+        }
+        
+        for split in splits:
+            cached_path = os.path.join(cached_dir, f"{split}.pt")
             
-            print(f"Tokenizing {split} split...")
-            with open(raw_path, 'r', encoding='utf-8') as f:
-                text = f.read()
-            
-            # Encode text
-            ids = enc.encode(text)
-            ids_tensor = torch.tensor(ids, dtype=torch.long)
-            
-            # Save token ids
-            torch.save(ids_tensor, cached_path)
-            print(f"Saved cached tokens to {cached_path} (Total tokens: {len(ids_tensor)})")
-            tokenized_data[split] = ids_tensor
-        else:
-            print(f"Loading cached tokens for {split} split...")
-            tokenized_data[split] = torch.load(cached_path, weights_only=True)
-            
+            if not os.path.exists(cached_path):
+                print(f"Loading and tokenizing {split} split for wikitext-103 using HF Datasets...")
+                hf_split = hf_split_mapping[split]
+                dataset = load_dataset("Salesforce/wikitext", "wikitext-103-v1", split=hf_split)
+                
+                # Combine all text lines in dataset
+                text = "\n".join(dataset["text"])
+                
+                # Encode text using tiktoken
+                ids = enc.encode(text)
+                ids_tensor = torch.tensor(ids, dtype=torch.long)
+                
+                # Save token ids
+                torch.save(ids_tensor, cached_path)
+                print(f"Saved cached tokens to {cached_path} (Total tokens: {len(ids_tensor)})")
+                tokenized_data[split] = ids_tensor
+            else:
+                print(f"Loading cached tokens for {split} split...")
+                tokenized_data[split] = torch.load(cached_path, weights_only=True)
+                
+    else:
+        raise ValueError(f"Unknown dataset_name: {dataset_name}")
+        
     # Create datasets
     datasets = {
-        split: WikiText2Dataset(tokenized_data[split], seq_len=seq_len, prompt_len=prompt_len)
+        split: WikiTextDataset(tokenized_data[split], seq_len=seq_len, prompt_len=prompt_len)
         for split in splits
     }
     
     return datasets, enc.n_vocab
 
-def get_dataloaders(data_dir="data", batch_size=16, seq_len=256, prompt_len=128):
-    datasets, vocab_size = get_or_prepare_data(data_dir, seq_len, prompt_len)
+def get_dataloaders(data_dir="data", dataset_name="wikitext-103", batch_size=16, seq_len=256, prompt_len=128):
+    datasets, vocab_size = get_or_prepare_data(data_dir, dataset_name, seq_len, prompt_len)
+    
+    # Optimize dataloading performance for GPUs (Kaggle T4)
+    use_cuda = torch.cuda.is_available()
+    num_workers = 2 if use_cuda else 0
+    pin_memory = True if use_cuda else False
     
     dataloaders = {
-        "train": DataLoader(datasets["train"], batch_size=batch_size, shuffle=True, drop_last=True),
-        "val": DataLoader(datasets["val"], batch_size=batch_size, shuffle=False, drop_last=False),
-        "test": DataLoader(datasets["test"], batch_size=batch_size, shuffle=False, drop_last=False)
+        "train": DataLoader(datasets["train"], batch_size=batch_size, shuffle=True, drop_last=True, num_workers=num_workers, pin_memory=pin_memory),
+        "val": DataLoader(datasets["val"], batch_size=batch_size, shuffle=False, drop_last=False, num_workers=num_workers, pin_memory=pin_memory),
+        "test": DataLoader(datasets["test"], batch_size=batch_size, shuffle=False, drop_last=False, num_workers=num_workers, pin_memory=pin_memory)
     }
     
     return dataloaders, vocab_size
 
 if __name__ == "__main__":
-    # Test data preparation
-    dataloaders, vocab_size = get_dataloaders(batch_size=4)
+    # Test data preparation with wikitext-2 for quick run
+    dataloaders, vocab_size = get_dataloaders(dataset_name="wikitext-2", batch_size=4)
     print(f"Vocab size: {vocab_size}")
     for k, v in dataloaders.items():
         batch = next(iter(v))
@@ -134,6 +177,4 @@ if __name__ == "__main__":
         print(f"  input_ids: {batch['input_ids'].shape}")
         print(f"  attention_mask: {batch['attention_mask'].shape}")
         print(f"  labels: {batch['labels'].shape}")
-        print(f"  Sample prompt labels (should be -100): {batch['labels'][0, :10]}")
-        print(f"  Sample response labels (should be token ids): {batch['labels'][0, 128:138]}")
         break
