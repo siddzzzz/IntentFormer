@@ -29,33 +29,34 @@ def evaluate(model, dataloader, device, model_type, prompt_len):
     criterion = nn.CrossEntropyLoss(ignore_index=-100)
     
     with torch.no_grad():
-        for batch in dataloader:
-            input_ids = batch["input_ids"].to(device)
-            labels = batch["labels"].to(device)
-            
-            if model_type == "intentformer":
-                # In validation/test, we perform forward pass which does the predicted goal loop
-                logits, aux_outputs = model(input_ids)
+        with torch.cuda.amp.autocast(enabled=(device.type == "cuda")):
+            for batch in dataloader:
+                input_ids = batch["input_ids"].to(device)
+                labels = batch["labels"].to(device)
                 
-                # Language modeling loss on response tokens
-                loss_lm = criterion(logits.view(-1, logits.size(-1)), labels.view(-1))
-                
-                # Goal prediction loss
-                pred_goal = aux_outputs["predicted_goal"]
-                tgt_goal = aux_outputs["target_goal"]
-                loss_goal = F.mse_loss(pred_goal, tgt_goal)
-                
-                # Goal cosine similarity
-                cos_sim = F.cosine_similarity(pred_goal, tgt_goal).mean().item()
-                
-                total_loss_goal += loss_goal.item()
-                total_cos_sim += cos_sim
-            else:
-                logits, _ = model(input_ids)
-                loss_lm = criterion(logits.view(-1, logits.size(-1)), labels.view(-1))
-                
-            total_loss_lm += loss_lm.item()
-            total_batches += 1
+                if model_type == "intentformer":
+                    # In validation/test, we perform forward pass which does the predicted goal loop
+                    logits, aux_outputs = model(input_ids)
+                    
+                    # Language modeling loss on response tokens
+                    loss_lm = criterion(logits.view(-1, logits.size(-1)), labels.view(-1))
+                    
+                    # Goal prediction loss
+                    pred_goal = aux_outputs["predicted_goal"]
+                    tgt_goal = aux_outputs["target_goal"]
+                    loss_goal = F.mse_loss(pred_goal, tgt_goal)
+                    
+                    # Goal cosine similarity
+                    cos_sim = F.cosine_similarity(pred_goal, tgt_goal).mean().item()
+                    
+                    total_loss_goal += loss_goal.item()
+                    total_cos_sim += cos_sim
+                else:
+                    logits, _ = model(input_ids)
+                    loss_lm = criterion(logits.view(-1, logits.size(-1)), labels.view(-1))
+                    
+                total_loss_lm += loss_lm.item()
+                total_batches += 1
             
     avg_loss_lm = total_loss_lm / total_batches
     perplexity = math.exp(min(avg_loss_lm, 100)) # Avoid overflow
@@ -105,6 +106,7 @@ def main():
     parser.add_argument("--lambda_goal", type=float, default=1.0)
     parser.add_argument("--checkpoint_dir", type=str, default="checkpoints")
     parser.add_argument("--run_name", type=str, default=None)
+    parser.add_argument("--dataset", type=str, default="wikitext-103", choices=["wikitext-2", "wikitext-103"])
     parser.add_argument("--resume", type=str, default=None)
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
@@ -122,6 +124,7 @@ def main():
     # Load dataloaders
     print("Preparing dataloaders...")
     dataloaders, vocab_size = get_dataloaders(
+        dataset_name=args.dataset,
         batch_size=args.batch_size, 
         seq_len=args.seq_len, 
         prompt_len=args.prompt_len
@@ -153,12 +156,6 @@ def main():
         
     model = model.to(device)
     
-    # Optimizer
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.01)
-    
-    # Criterion
-    criterion = nn.CrossEntropyLoss(ignore_index=-100)
-    
     # Resume training
     start_epoch = 1
     global_step = 0
@@ -177,12 +174,12 @@ def main():
     else:
         metrics_history = []
         
+    checkpoint = None
     if args.resume:
         if os.path.isfile(args.resume):
             print(f"Resuming training from checkpoint: {args.resume}")
             checkpoint = torch.load(args.resume, map_location=device, weights_only=False)
             model.load_state_dict(checkpoint["model_state_dict"])
-            optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
             start_epoch = checkpoint["epoch"] + 1
             global_step = checkpoint.get("global_step", 0)
             best_val_loss = checkpoint.get("best_val_loss", float("inf"))
@@ -192,11 +189,28 @@ def main():
                 torch.set_rng_state(checkpoint["rng_state"].cpu())
             if "cuda_rng_state" in checkpoint and torch.cuda.is_available():
                 torch.cuda.set_rng_state_all([s.cpu() for s in checkpoint["cuda_rng_state"]])
-                
             print(f"Loaded checkpoint successfully. Resuming at epoch {start_epoch}")
         else:
             print(f"No checkpoint found at {args.resume}. Starting from scratch.")
             
+    # Wrap model in nn.DataParallel for Multi-GPU training (Kaggle 2x T4)
+    if torch.cuda.device_count() > 1:
+        print(f"Using {torch.cuda.device_count()} GPUs with nn.DataParallel!")
+        model = nn.DataParallel(model)
+        
+    # Optimizer
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.01)
+    
+    # Criterion
+    criterion = nn.CrossEntropyLoss(ignore_index=-100)
+    
+    # Load optimizer state if resuming
+    if checkpoint is not None and "optimizer_state_dict" in checkpoint:
+        optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
+        print("Loaded optimizer state dict.")
+            
+    # Initialize GradScaler for mixed-precision training
+    scaler = torch.cuda.amp.GradScaler(enabled=(device.type == "cuda"))
     print(f"Total trainable parameters: {sum(p.numel() for p in model.parameters() if p.requires_grad):,}")
     
     for epoch in range(start_epoch, args.epochs + 1):
@@ -213,39 +227,45 @@ def main():
             
             optimizer.zero_grad()
             
-            if args.model_type == "intentformer":
-                logits, aux_outputs = model(input_ids)
-                
-                # Language modeling loss on response tokens
-                loss_lm = criterion(logits.view(-1, logits.size(-1)), labels.view(-1))
-                
-                # Goal prediction loss
-                pred_goal = aux_outputs["predicted_goal"]
-                tgt_goal = aux_outputs["target_goal"]
-                loss_goal = F.mse_loss(pred_goal, tgt_goal)
-                
-                # Joint loss
-                loss = loss_lm + args.lambda_goal * loss_goal
-                
-                epoch_loss_goal += loss_goal.item()
-            else:
-                logits, _ = model(input_ids)
-                loss_lm = criterion(logits.view(-1, logits.size(-1)), labels.view(-1))
-                loss = loss_lm
-                
-            loss.backward()
+            # Wrap forward pass in autocast for float16 mixed-precision
+            with torch.cuda.amp.autocast(enabled=(device.type == "cuda")):
+                if args.model_type == "intentformer":
+                    logits, aux_outputs = model(input_ids)
+                    
+                    # Language modeling loss on response tokens
+                    loss_lm = criterion(logits.view(-1, logits.size(-1)), labels.view(-1))
+                    
+                    # Goal prediction loss
+                    pred_goal = aux_outputs["predicted_goal"]
+                    tgt_goal = aux_outputs["target_goal"]
+                    loss_goal = F.mse_loss(pred_goal, tgt_goal)
+                    
+                    # Joint loss
+                    loss = loss_lm + args.lambda_goal * loss_goal
+                    
+                    epoch_loss_goal += loss_goal.item()
+                else:
+                    logits, _ = model(input_ids)
+                    loss_lm = criterion(logits.view(-1, logits.size(-1)), labels.view(-1))
+                    loss = loss_lm
             
-            # Gradient clipping
+            # Scaled backward pass
+            scaler.scale(loss).backward()
+            
+            # Unscale gradients for clipping
+            scaler.unscale_(optimizer)
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             
-            optimizer.step()
+            # Scaled step
+            scaler.step(optimizer)
+            scaler.update()
             
             epoch_loss_lm += loss_lm.item()
             epoch_batches += 1
             global_step += 1
             
-            # Log interval: print training status every 50 batches
-            if batch_idx % 10 == 0:
+            # Log interval: print training status every 100 batches (reduces stdout overhead)
+            if batch_idx % 100 == 0:
                 log_str = f"Batch {batch_idx}/{len(dataloaders['train'])} | LM Loss: {loss_lm.item():.4f}"
                 if args.model_type == "intentformer":
                     log_str += f" | Goal Loss: {loss_goal.item():.4f} | Total Loss: {loss.item():.4f}"
@@ -296,7 +316,7 @@ def main():
         checkpoint_state = {
             "epoch": epoch,
             "global_step": global_step,
-            "model_state_dict": model.state_dict(),
+            "model_state_dict": (model.module if isinstance(model, nn.DataParallel) else model).state_dict(),
             "optimizer_state_dict": optimizer.state_dict(),
             "best_val_loss": best_val_loss,
             "rng_state": torch.get_rng_state(),
