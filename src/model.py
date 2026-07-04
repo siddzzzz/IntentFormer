@@ -1,4 +1,5 @@
 import math
+import random
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -359,7 +360,7 @@ class IntentFormer(nn.Module):
         predicted_goal = self.goal_predictor(h_prompt_pool)
         return predicted_goal
         
-    def forward(self, input_ids, attention_mask=None, goal=None):
+    def forward(self, input_ids, attention_mask=None, goal=None, prompt_len=None):
         """
         Runs the full sequence using the given goal vector for response tokens.
         If goal is not provided, this runs in training mode:
@@ -379,8 +380,14 @@ class IntentFormer(nn.Module):
             # This allows extracting the natural completion target and prompt states
             logits_causal, x_causal = self.forward_with_goal(input_ids, goal=None)
             
-            # Mean-pool over prompt tokens (first prompt_len tokens)
-            h_prompt_pool = x_causal[:, :self.prompt_len, :].mean(dim=1) # (B, d_model)
+            # Randomly sample a prompt length during training to make predictor robust to variable lengths
+            if self.training:
+                p_len = random.randint(4, self.prompt_len)
+            else:
+                p_len = prompt_len if prompt_len is not None else self.prompt_len
+                
+            # Mean-pool over prompt tokens
+            h_prompt_pool = x_causal[:, :p_len, :].mean(dim=1) # (B, d_model)
             
             # Extract final layer state of the sequence's last token (detached target goal)
             target_goal = x_causal[:, -1, :].detach()
@@ -393,7 +400,8 @@ class IntentFormer(nn.Module):
             
             return logits, {
                 "predicted_goal": predicted_goal,
-                "target_goal": target_goal
+                "target_goal": target_goal,
+                "logits_causal": logits_causal
             }
         else:
             # In inference mode, goal is pre-computed and provided
