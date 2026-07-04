@@ -5,3 +5,5 @@ checkpoints/
 diagnostics/
 *.zip
 data_1/
+temp_kaggle/
+*zip
