@@ -125,11 +125,13 @@ def get_or_prepare_data(data_dir="data", dataset_name="wikitext-103", seq_len=25
                 hf_split = hf_split_mapping[split]
                 dataset = load_dataset("Salesforce/wikitext", "wikitext-103-v1", split=hf_split)
                 
-                # Combine all text lines in dataset
-                text = "\n".join(dataset["text"])
-                
-                # Encode text using tiktoken
-                ids = enc.encode(text)
+                # Encode text line by line to prevent massive RAM spikes
+                print(f"Streaming and encoding {split} split... (This may take a few minutes)")
+                ids = []
+                for item in dataset:
+                    line = item["text"]
+                    if line:
+                        ids.extend(enc.encode(line + "\n"))
                 ids_tensor = torch.tensor(ids, dtype=torch.long)
                 
                 # Save token ids
@@ -155,8 +157,11 @@ def get_dataloaders(data_dir="data", dataset_name="wikitext-103", batch_size=16,
     datasets, vocab_size = get_or_prepare_data(data_dir, dataset_name, seq_len, prompt_len)
     
     # Optimize dataloading performance for GPUs (Kaggle T4)
+    import platform
     use_cuda = torch.cuda.is_available()
-    num_workers = 2 if use_cuda else 0
+    # Windows 'spawn' duplicates RAM, but Linux 'fork' (Kaggle) handles workers efficiently
+    is_windows = platform.system() == 'Windows'
+    num_workers = 0 if is_windows else (2 if use_cuda else 0)
     pin_memory = True if use_cuda else False
     
     dataloaders = {
