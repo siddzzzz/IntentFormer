@@ -39,17 +39,17 @@ def sample_next_token(logits, temperature=0.7, top_k=50):
 
 def apply_repetition_penalty(logits, generated_tokens, penalty=1.2):
     """
-    Applies a repetition penalty to the logits of already generated tokens.
+    Applies a robust subtractive repetition penalty to the logits of already generated tokens.
     """
     if penalty == 1.0 or not generated_tokens:
         return logits
         
-    for token in set(generated_tokens):
-        # Apply penalty to logits
-        if logits[0, token] > 0:
-            logits[0, token] /= penalty
-        else:
-            logits[0, token] *= penalty
+    # Subtract a penalty proportional to the count of the token to suppress loops
+    from collections import Counter
+    counts = Counter(generated_tokens)
+    
+    for token, count in counts.items():
+        logits[0, token] -= (penalty - 1.0) * 5.0 * count
             
     return logits
 
@@ -82,48 +82,44 @@ def generate_baseline(model, prompt_ids, max_gen_len, temperature, top_k, repeti
 def generate_intentformer(model, prompt_ids, max_gen_len, temperature, top_k, repetition_penalty, device):
     model.eval()
     
-    orig_len = prompt_ids.size(1)
-    
-    # 1. Forward prompt only to get the predicted goal
-    with torch.no_grad():
-        # Ensure prompt is within prompt_len bounds
-        if prompt_ids.size(1) > model.prompt_len:
-            prompt_ids = prompt_ids[:, :model.prompt_len]
-            orig_len = model.prompt_len
-        elif prompt_ids.size(1) < model.prompt_len:
-            # Pad with 0 up to prompt_len to make it exactly prompt_len
-            pad_len = model.prompt_len - prompt_ids.size(1)
-            padding = torch.zeros((1, pad_len), dtype=torch.long, device=device)
-            prompt_ids = torch.cat([prompt_ids, padding], dim=1)
-            
-        predicted_goal = model.forward_prompt_only(prompt_ids)
-        
     input_ids = prompt_ids.clone()
     response_tokens = []
+    
+    # If the prompt is shorter than prompt_len (128), we first generate up to prompt_len causally (without goal)
+    if input_ids.size(1) < model.prompt_len:
+        print(f"Prompt is short ({input_ids.size(1)} tokens). Generating context up to {model.prompt_len} tokens causally...")
+        with torch.no_grad():
+            while input_ids.size(1) < model.prompt_len:
+                logits, _ = model.forward_with_goal(input_ids, goal=None) # Standard causal pass
+                next_token_logits = logits[:, -1, :]
+                next_token_logits = apply_repetition_penalty(next_token_logits, response_tokens, repetition_penalty)
+                next_token = sample_next_token(next_token_logits, temperature, top_k)
+                input_ids = torch.cat([input_ids, next_token], dim=1)
+                response_tokens.append(next_token.item())
+                
+    # Now we have exactly prompt_len (128) tokens in input_ids (or more if the original prompt was longer)
+    # 1. Forward prompt to get the predicted goal
+    with torch.no_grad():
+        prompt_ids_128 = input_ids[:, :model.prompt_len]
+        predicted_goal = model.forward_prompt_only(prompt_ids_128)
+        
+    # 2. Continue generation from index 128 onwards with goal conditioning active
+    generated = list(input_ids[0].cpu().numpy())
     
     with torch.no_grad():
         for step in range(max_gen_len):
             if input_ids.size(1) >= model.seq_len:
                 break
                 
-            # Run full pass using the pre-computed goal
             logits, _ = model(input_ids, goal=predicted_goal)
-            next_token_logits = logits[:, -1, :] # Last token logits: (1, vocab_size)
-            
-            # Apply repetition penalty (on generated response tokens only)
+            next_token_logits = logits[:, -1, :]
             next_token_logits = apply_repetition_penalty(next_token_logits, response_tokens, repetition_penalty)
-            
-            # Sample next token
             next_token = sample_next_token(next_token_logits, temperature, top_k)
-            
-            # Append next token
             input_ids = torch.cat([input_ids, next_token], dim=1)
             response_tokens.append(next_token.item())
+            generated.append(next_token.item())
             
-    # Extract only the original prompt tokens (before padding)
-    orig_prompt_tokens = list(input_ids[0, :orig_len].cpu().numpy())
-    
-    return orig_prompt_tokens + response_tokens
+    return generated
 
 def main():
     parser = argparse.ArgumentParser(description="Generate text using Baseline vs IntentFormer")
@@ -139,6 +135,14 @@ def main():
     
     set_seed(args.seed)
     
+    def safe_print(text):
+        import sys
+        try:
+            print(text)
+        except UnicodeEncodeError:
+            encoding = sys.stdout.encoding or 'utf-8'
+            print(text.encode(encoding, errors='replace').decode(encoding))
+            
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Using device: {device}")
     
@@ -169,7 +173,7 @@ def main():
         baseline_text = enc.decode(baseline_tokens)
         print("-" * 50)
         print("BASELINE GENERATED TEXT:")
-        print(baseline_text)
+        safe_print(baseline_text)
         print("-" * 50)
     else:
         print(f"Baseline checkpoint not found at {args.baseline_ckpt}, skipping baseline generation.")
@@ -180,11 +184,9 @@ def main():
         ckpt = torch.load(args.intentformer_ckpt, map_location=device, weights_only=False)
         vocab_size = ckpt["model_state_dict"]["wte.weight"].shape[0]
         
-        use_gating = ckpt.get("use_gating", False)
         intentformer = IntentFormer(
             vocab_size=vocab_size, d_model=256, n_heads=8, 
-            seq_len=256, prompt_len=128, decay_horizon=128, n_layers=6,
-            use_gating=use_gating
+            seq_len=256, prompt_len=128, decay_horizon=128, n_layers=6
         )
         intentformer.load_state_dict(ckpt["model_state_dict"])
         intentformer = intentformer.to(device)
@@ -199,7 +201,7 @@ def main():
         intentformer_text = enc.decode(intentformer_tokens)
         print("-" * 50)
         print("INTENTFORMER GENERATED TEXT:")
-        print(intentformer_text)
+        safe_print(intentformer_text)
         print("-" * 50)
     else:
         print(f"IntentFormer checkpoint not found at {args.intentformer_ckpt}, skipping intentformer generation.")

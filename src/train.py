@@ -109,7 +109,10 @@ def main():
     parser.add_argument("--dataset", type=str, default="wikitext-103", choices=["wikitext-2", "wikitext-103"])
     parser.add_argument("--resume", type=str, default=None)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--no_amp", action="store_true", help="Disable mixed precision (AMP) training")
     args = parser.parse_args()
+    
+    args.amp = not args.no_amp
     
     if args.run_name is None:
         args.run_name = args.model_type
@@ -210,7 +213,7 @@ def main():
         print("Loaded optimizer state dict.")
             
     # Initialize GradScaler for mixed-precision training
-    scaler = torch.cuda.amp.GradScaler(enabled=(device.type == "cuda"))
+    scaler = torch.cuda.amp.GradScaler(enabled=(device.type == "cuda" and args.amp))
     print(f"Total trainable parameters: {sum(p.numel() for p in model.parameters() if p.requires_grad):,}")
     
     for epoch in range(start_epoch, args.epochs + 1):
@@ -228,12 +231,19 @@ def main():
             optimizer.zero_grad()
             
             # Wrap forward pass in autocast for float16 mixed-precision
-            with torch.cuda.amp.autocast(enabled=(device.type == "cuda")):
+            with torch.cuda.amp.autocast(enabled=(device.type == "cuda" and args.amp)):
                 if args.model_type == "intentformer":
                     logits, aux_outputs = model(input_ids)
                     
-                    # Language modeling loss on response tokens
-                    loss_lm = criterion(logits.view(-1, logits.size(-1)), labels.view(-1))
+                    # Language modeling loss on response tokens (goal-guided path)
+                    loss_lm_goal = criterion(logits.view(-1, logits.size(-1)), labels.view(-1))
+                    
+                    # Language modeling loss on causal path (standard causal LM training)
+                    logits_causal = aux_outputs["logits_causal"]
+                    loss_lm_causal = criterion(logits_causal.view(-1, logits_causal.size(-1)), labels.view(-1))
+                    
+                    # Joint LM loss
+                    loss_lm = loss_lm_goal + 0.5 * loss_lm_causal
                     
                     # Goal prediction loss
                     pred_goal = aux_outputs["predicted_goal"]
@@ -260,7 +270,8 @@ def main():
             scaler.step(optimizer)
             scaler.update()
             
-            epoch_loss_lm += loss_lm.item()
+            # Log only the pure LM loss for perplexity calculations, not the joint loss
+            epoch_loss_lm += loss_lm_goal.item() if args.model_type == "intentformer" else loss_lm.item()
             epoch_batches += 1
             global_step += 1
             
