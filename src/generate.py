@@ -81,30 +81,24 @@ def generate_baseline(model, prompt_ids, max_gen_len, temperature, top_k, repeti
 
 def generate_intentformer(model, prompt_ids, max_gen_len, temperature, top_k, repetition_penalty, device):
     model.eval()
+    orig_len = prompt_ids.size(1)
     
+    # 1. Forward prompt only to get the predicted goal
+    with torch.no_grad():
+        # Ensure prompt is within prompt_len bounds
+        if prompt_ids.size(1) > model.prompt_len:
+            prompt_ids = prompt_ids[:, :model.prompt_len]
+            orig_len = model.prompt_len
+        elif prompt_ids.size(1) < model.prompt_len:
+            # Pad with 0 up to prompt_len to make it exactly prompt_len
+            pad_len = model.prompt_len - prompt_ids.size(1)
+            padding = torch.zeros((1, pad_len), dtype=torch.long, device=device)
+            prompt_ids = torch.cat([prompt_ids, padding], dim=1)
+            
+        predicted_goal = model.forward_prompt_only(prompt_ids)
+        
     input_ids = prompt_ids.clone()
     response_tokens = []
-    
-    # If the prompt is shorter than prompt_len (128), we first generate up to prompt_len causally (without goal)
-    if input_ids.size(1) < model.prompt_len:
-        print(f"Prompt is short ({input_ids.size(1)} tokens). Generating context up to {model.prompt_len} tokens causally...")
-        with torch.no_grad():
-            while input_ids.size(1) < model.prompt_len:
-                logits, _ = model.forward_with_goal(input_ids, goal=None) # Standard causal pass
-                next_token_logits = logits[:, -1, :]
-                next_token_logits = apply_repetition_penalty(next_token_logits, response_tokens, repetition_penalty)
-                next_token = sample_next_token(next_token_logits, temperature, top_k)
-                input_ids = torch.cat([input_ids, next_token], dim=1)
-                response_tokens.append(next_token.item())
-                
-    # Now we have exactly prompt_len (128) tokens in input_ids (or more if the original prompt was longer)
-    # 1. Forward prompt to get the predicted goal
-    with torch.no_grad():
-        prompt_ids_128 = input_ids[:, :model.prompt_len]
-        predicted_goal = model.forward_prompt_only(prompt_ids_128)
-        
-    # 2. Continue generation from index 128 onwards with goal conditioning active
-    generated = list(input_ids[0].cpu().numpy())
     
     with torch.no_grad():
         for step in range(max_gen_len):
@@ -117,9 +111,11 @@ def generate_intentformer(model, prompt_ids, max_gen_len, temperature, top_k, re
             next_token = sample_next_token(next_token_logits, temperature, top_k)
             input_ids = torch.cat([input_ids, next_token], dim=1)
             response_tokens.append(next_token.item())
-            generated.append(next_token.item())
             
-    return generated
+    # Extract only the original prompt tokens (before padding)
+    orig_prompt_tokens = list(input_ids[0, :orig_len].cpu().numpy())
+    
+    return orig_prompt_tokens + response_tokens
 
 def main():
     parser = argparse.ArgumentParser(description="Generate text using Baseline vs IntentFormer")
