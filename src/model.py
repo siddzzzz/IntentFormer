@@ -3,6 +3,7 @@ import random
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import torch.utils.checkpoint
 
 class CausalSelfAttention(nn.Module):
     def __init__(self, d_model=256, n_heads=8, seq_len=256, dropout=0.1):
@@ -252,6 +253,14 @@ class BaselineTransformer(nn.Module):
         for pn, p in self.named_parameters():
             if pn.endswith('out_proj.weight') or pn.endswith('c_proj.weight'):
                 nn.init.normal_(p, mean=0.0, std=0.02 / math.sqrt(2 * n_layers))
+                
+        self.gradient_checkpointing = False
+
+    def gradient_checkpointing_enable(self):
+        self.gradient_checkpointing = True
+
+    def gradient_checkpointing_disable(self):
+        self.gradient_checkpointing = False
         
     def _init_weights(self, module):
         if isinstance(module, nn.Linear):
@@ -276,7 +285,10 @@ class BaselineTransformer(nn.Module):
         x = self.drop(x)
         
         for block in self.blocks:
-            x = block(x)
+            if self.gradient_checkpointing and self.training:
+                x = torch.utils.checkpoint.checkpoint(block, x, use_reentrant=False)
+            else:
+                x = block(x)
             
         x = self.ln_f(x)
         logits = self.lm_head(x) # (B, N, vocab_size)
@@ -320,6 +332,14 @@ class IntentFormer(nn.Module):
         for pn, p in self.named_parameters():
             if pn.endswith('out_proj.weight') or pn.endswith('c_proj.weight'):
                 nn.init.normal_(p, mean=0.0, std=0.02 / math.sqrt(2 * n_layers))
+                
+        self.gradient_checkpointing = False
+
+    def gradient_checkpointing_enable(self):
+        self.gradient_checkpointing = True
+
+    def gradient_checkpointing_disable(self):
+        self.gradient_checkpointing = False
         
     def _init_weights(self, module):
         if isinstance(module, nn.Linear):
@@ -349,7 +369,10 @@ class IntentFormer(nn.Module):
         
         # Forward prompt through block layers using goal=None (acts as standard causal self-attention)
         for block in self.blocks:
-            x = block(x, goal=None)
+            if self.gradient_checkpointing and self.training:
+                x = torch.utils.checkpoint.checkpoint(block, x, None, use_reentrant=False)
+            else:
+                x = block(x, goal=None)
             
         x = self.ln_f(x)
         
@@ -422,7 +445,10 @@ class IntentFormer(nn.Module):
         
         # Forward through layers with goal conditioning active
         for block in self.blocks:
-            x = block(x, goal=goal)
+            if self.gradient_checkpointing and self.training:
+                x = torch.utils.checkpoint.checkpoint(block, x, goal, use_reentrant=False)
+            else:
+                x = block(x, goal=goal)
             
         x = self.ln_f(x)
         logits = self.lm_head(x)
