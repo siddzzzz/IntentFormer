@@ -242,7 +242,7 @@ def get_dataloaders(data_dir="data", dataset_name="wikitext-103", batch_size=16,
         dataloaders["val"] = DataLoader(datasets["val"], batch_size=batch_size, shuffle=False, drop_last=False, num_workers=num_workers, pin_memory=pin_memory)
     if "test" in splits:
         dataloaders["test"] = DataLoader(datasets["test"], batch_size=batch_size, shuffle=False, drop_last=False, num_workers=num_workers, pin_memory=pin_memory)
-    }
+    
     
     return dataloaders, vocab_size
 
