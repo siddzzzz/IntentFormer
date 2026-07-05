@@ -113,13 +113,12 @@ def download_file(url, dest_path):
     print("Download completed.")
 
 
-def get_or_prepare_data(data_dir="data", dataset_name="wikitext-103", seq_len=256, prompt_len=128):
+def get_or_prepare_data(data_dir="data", dataset_name="wikitext-103", seq_len=256, prompt_len=128, splits=["train", "val", "test"]):
     raw_dir = os.path.join(data_dir, "raw")
     cached_dir = os.path.join(data_dir, "cached", dataset_name)
     os.makedirs(raw_dir, exist_ok=True)
     os.makedirs(cached_dir, exist_ok=True)
     
-    splits = ["train", "val", "test"]
     tokenized_data = {}
     
     # Initialize tiktoken GPT-2 encoder
@@ -194,11 +193,13 @@ def get_or_prepare_data(data_dir="data", dataset_name="wikitext-103", seq_len=25
         train_bin = os.path.join(data_dir, "slimpajama", "train.bin")
         val_bin = os.path.join(data_dir, "slimpajama", "val.bin")
         
-        datasets = {
-            "train": SlimPajamaDataset(train_bin, seq_len=seq_len, prompt_len=prompt_len),
-            "val": SlimPajamaDataset(val_bin if os.path.exists(val_bin) else train_bin, seq_len=seq_len, prompt_len=prompt_len),
-            "test": SlimPajamaDataset(val_bin if os.path.exists(val_bin) else train_bin, seq_len=seq_len, prompt_len=prompt_len)
-        }
+        datasets = {}
+        if "train" in splits:
+            datasets["train"] = SlimPajamaDataset(train_bin, seq_len=seq_len, prompt_len=prompt_len)
+        if "val" in splits:
+            datasets["val"] = SlimPajamaDataset(val_bin if os.path.exists(val_bin) else train_bin, seq_len=seq_len, prompt_len=prompt_len)
+        if "test" in splits:
+            datasets["test"] = SlimPajamaDataset(val_bin if os.path.exists(val_bin) else train_bin, seq_len=seq_len, prompt_len=prompt_len)
         return datasets, enc.n_vocab
         
     else:
@@ -213,11 +214,11 @@ def get_or_prepare_data(data_dir="data", dataset_name="wikitext-103", seq_len=25
     return datasets, enc.n_vocab
 
 
-def get_dataloaders(data_dir="data", dataset_name="wikitext-103", batch_size=16, seq_len=256, prompt_len=128, start_step=0, gradient_accumulation_steps=1):
-    datasets, vocab_size = get_or_prepare_data(data_dir, dataset_name, seq_len, prompt_len)
+def get_dataloaders(data_dir="data", dataset_name="wikitext-103", batch_size=16, seq_len=256, prompt_len=128, start_step=0, gradient_accumulation_steps=1, splits=["train", "val", "test"]):
+    datasets, vocab_size = get_or_prepare_data(data_dir, dataset_name, seq_len, prompt_len, splits=splits)
     
     # If resuming, set the dataset offset to avoid repeating samples
-    if start_step > 0:
+    if start_step > 0 and "train" in splits:
         start_sample_offset = start_step * batch_size * gradient_accumulation_steps
         if hasattr(datasets["train"], "start_sample_offset"):
             datasets["train"].start_sample_offset = start_sample_offset
@@ -234,10 +235,13 @@ def get_dataloaders(data_dir="data", dataset_name="wikitext-103", batch_size=16,
     # Don't shuffle SlimPajama to ensure exact resuming and non-repetition of samples
     shuffle_train = (dataset_name != "slimpajama")
     
-    dataloaders = {
-        "train": DataLoader(datasets["train"], batch_size=batch_size, shuffle=shuffle_train, drop_last=True, num_workers=num_workers, pin_memory=pin_memory),
-        "val": DataLoader(datasets["val"], batch_size=batch_size, shuffle=False, drop_last=False, num_workers=num_workers, pin_memory=pin_memory),
-        "test": DataLoader(datasets["test"], batch_size=batch_size, shuffle=False, drop_last=False, num_workers=num_workers, pin_memory=pin_memory)
+    dataloaders = {}
+    if "train" in splits:
+        dataloaders["train"] = DataLoader(datasets["train"], batch_size=batch_size, shuffle=shuffle_train, drop_last=True, num_workers=num_workers, pin_memory=pin_memory)
+    if "val" in splits:
+        dataloaders["val"] = DataLoader(datasets["val"], batch_size=batch_size, shuffle=False, drop_last=False, num_workers=num_workers, pin_memory=pin_memory)
+    if "test" in splits:
+        dataloaders["test"] = DataLoader(datasets["test"], batch_size=batch_size, shuffle=False, drop_last=False, num_workers=num_workers, pin_memory=pin_memory)
     }
     
     return dataloaders, vocab_size
