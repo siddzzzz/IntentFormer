@@ -119,6 +119,7 @@ def main():
     parser.add_argument("--grad_checkpointing", action="store_true", help="Enable gradient checkpointing (saves massive activation VRAM)")
     parser.add_argument("--gradient_accumulation_steps", type=int, default=1, help="Number of gradient accumulation steps")
     parser.add_argument("--checkpoint_steps", type=int, default=7500, help="Save checkpoins and run validation evaluation every N steps")
+    parser.add_argument("--project_goal_once", action="store_true", help="Project the goal vector once at the model level instead of in every layer")
     
     args = parser.parse_args()
     args.amp = not args.no_amp
@@ -195,7 +196,8 @@ def main():
             prompt_len=args.prompt_len,
             decay_horizon=args.decay_horizon,
             n_layers=args.n_layers,
-            dropout=0.1
+            dropout=0.1,
+            project_goal_once=args.project_goal_once
         )
         
     if checkpoint is not None:

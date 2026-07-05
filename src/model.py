@@ -58,7 +58,7 @@ class CausalSelfAttention(nn.Module):
 
 
 class IntentGuidedSelfAttention(nn.Module):
-    def __init__(self, d_model=256, n_heads=8, seq_len=256, prompt_len=128, decay_horizon=128, dropout=0.1):
+    def __init__(self, d_model=256, n_heads=8, seq_len=256, prompt_len=128, decay_horizon=128, dropout=0.1, project_goal_once=False):
         super().__init__()
         assert d_model % n_heads == 0, "d_model must be divisible by n_heads"
         self.d_model = d_model
@@ -67,6 +67,7 @@ class IntentGuidedSelfAttention(nn.Module):
         self.seq_len = seq_len
         self.prompt_len = prompt_len
         self.decay_horizon = decay_horizon
+        self.project_goal_once = project_goal_once
         
         # Standard projections
         self.q_proj = nn.Linear(d_model, d_model, bias=False)
@@ -74,9 +75,10 @@ class IntentGuidedSelfAttention(nn.Module):
         self.v_proj = nn.Linear(d_model, d_model, bias=False)
         self.out_proj = nn.Linear(d_model, d_model, bias=False)
         
-        # Goal projections (specialized subspace)
-        self.k_goal_proj = nn.Linear(d_model, d_model, bias=False)
-        self.v_goal_proj = nn.Linear(d_model, d_model, bias=False)
+        # Goal projections (specialized subspace) - only instantiate if not projected once
+        if not project_goal_once:
+            self.k_goal_proj = nn.Linear(d_model, d_model, bias=False)
+            self.v_goal_proj = nn.Linear(d_model, d_model, bias=False)
             
         self.attn_dropout = nn.Dropout(dropout)
         self.resid_dropout = nn.Dropout(dropout)
@@ -106,7 +108,7 @@ class IntentGuidedSelfAttention(nn.Module):
                 gamma[i, 0] = 0.0
         self.register_buffer("gamma", gamma.view(1, 1, seq_len, 1))
         
-    def forward(self, x, goal=None):
+    def forward(self, x, goal=None, goal_k=None, goal_v=None):
         """
         Args:
             x: shape (B, N, d_model)
@@ -125,9 +127,13 @@ class IntentGuidedSelfAttention(nn.Module):
         
         # If goal is provided, inject it
         if goal is not None:
-            # Project goal to Key and Value
-            k_g = self.k_goal_proj(goal).view(B, self.n_heads, 1, self.d_head) # (B, n_heads, 1, d_head)
-            v_g = self.v_goal_proj(goal).view(B, self.n_heads, 1, self.d_head) # (B, n_heads, 1, d_head)
+            if goal_k is not None and goal_v is not None:
+                # Use pre-projected goal keys and values (shared/projected once)
+                k_g = goal_k.view(B, self.n_heads, 1, self.d_head)
+                v_g = goal_v.view(B, self.n_heads, 1, self.d_head)
+            else:
+                k_g = self.k_goal_proj(goal).view(B, self.n_heads, 1, self.d_head)
+                v_g = self.v_goal_proj(goal).view(B, self.n_heads, 1, self.d_head)
             
             # Compute goal attention scores: dot product of query and goal key
             s_goal = torch.matmul(q, k_g.transpose(-2, -1)) / math.sqrt(self.d_head) # (B, n_heads, N, 1)
@@ -185,7 +191,7 @@ class MLP(nn.Module):
 
 
 class TransformerBlock(nn.Module):
-    def __init__(self, d_model=256, n_heads=8, seq_len=256, prompt_len=128, decay_horizon=128, dropout=0.1, use_intent=False):
+    def __init__(self, d_model=256, n_heads=8, seq_len=256, prompt_len=128, decay_horizon=128, dropout=0.1, use_intent=False, project_goal_once=False):
         super().__init__()
         self.use_intent = use_intent
         self.ln_1 = nn.LayerNorm(d_model)
@@ -193,7 +199,8 @@ class TransformerBlock(nn.Module):
         if use_intent:
             self.attn = IntentGuidedSelfAttention(
                 d_model=d_model, n_heads=n_heads, seq_len=seq_len, 
-                prompt_len=prompt_len, decay_horizon=decay_horizon, dropout=dropout
+                prompt_len=prompt_len, decay_horizon=decay_horizon, dropout=dropout,
+                project_goal_once=project_goal_once
             )
         else:
             self.attn = CausalSelfAttention(
@@ -203,9 +210,9 @@ class TransformerBlock(nn.Module):
         self.ln_2 = nn.LayerNorm(d_model)
         self.mlp = MLP(d_model=d_model, d_ff=d_model * 4, dropout=dropout)
         
-    def forward(self, x, goal=None):
+    def forward(self, x, goal=None, goal_k=None, goal_v=None):
         if self.use_intent:
-            x = x + self.attn(self.ln_1(x), goal=goal)
+            x = x + self.attn(self.ln_1(x), goal=goal, goal_k=goal_k, goal_v=goal_v)
         else:
             x = x + self.attn(self.ln_1(x))
             
@@ -297,10 +304,11 @@ class BaselineTransformer(nn.Module):
 
 
 class IntentFormer(nn.Module):
-    def __init__(self, vocab_size, d_model=256, n_heads=8, seq_len=256, prompt_len=128, decay_horizon=128, n_layers=6, dropout=0.1):
+    def __init__(self, vocab_size, d_model=256, n_heads=8, seq_len=256, prompt_len=128, decay_horizon=128, n_layers=6, dropout=0.1, project_goal_once=False):
         super().__init__()
         self.seq_len = seq_len
         self.prompt_len = prompt_len
+        self.project_goal_once = project_goal_once
         
         self.wte = nn.Embedding(vocab_size, d_model)
         self.wpe = nn.Embedding(seq_len, d_model)
@@ -311,7 +319,7 @@ class IntentFormer(nn.Module):
             TransformerBlock(
                 d_model=d_model, n_heads=n_heads, seq_len=seq_len, 
                 prompt_len=prompt_len, decay_horizon=decay_horizon, 
-                dropout=dropout, use_intent=True
+                dropout=dropout, use_intent=True, project_goal_once=project_goal_once
             )
             for _ in range(n_layers)
         ])
@@ -321,6 +329,10 @@ class IntentFormer(nn.Module):
         
         # Goal predictor network
         self.goal_predictor = GoalPredictor(d_model=d_model, d_ff=d_model * 4, dropout=dropout)
+        
+        if project_goal_once:
+            self.k_goal_proj = nn.Linear(d_model, d_model, bias=False)
+            self.v_goal_proj = nn.Linear(d_model, d_model, bias=False)
         
         # Weight tying
         self.lm_head.weight = self.wte.weight
@@ -370,9 +382,9 @@ class IntentFormer(nn.Module):
         # Forward prompt through block layers using goal=None (acts as standard causal self-attention)
         for block in self.blocks:
             if self.gradient_checkpointing and self.training:
-                x = torch.utils.checkpoint.checkpoint(block, x, None, use_reentrant=False)
+                x = torch.utils.checkpoint.checkpoint(block, x, None, None, None, use_reentrant=False)
             else:
-                x = block(x, goal=None)
+                x = block(x, goal=None, goal_k=None, goal_v=None)
             
         x = self.ln_f(x)
         
@@ -443,12 +455,18 @@ class IntentFormer(nn.Module):
         x = self.wte(input_ids) + self.wpe(pos)
         x = self.drop(x)
         
+        if goal is not None and self.project_goal_once:
+            goal_k = self.k_goal_proj(goal)
+            goal_v = self.v_goal_proj(goal)
+        else:
+            goal_k, goal_v = None, None
+            
         # Forward through layers with goal conditioning active
         for block in self.blocks:
             if self.gradient_checkpointing and self.training:
-                x = torch.utils.checkpoint.checkpoint(block, x, goal, use_reentrant=False)
+                x = torch.utils.checkpoint.checkpoint(block, x, goal, goal_k, goal_v, use_reentrant=False)
             else:
-                x = block(x, goal=goal)
+                x = block(x, goal=goal, goal_k=goal_k, goal_v=goal_v)
             
         x = self.ln_f(x)
         logits = self.lm_head(x)
