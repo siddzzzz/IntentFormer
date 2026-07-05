@@ -168,6 +168,12 @@ def main():
     parser.add_argument("--max_gen_len", type=int, default=64)
     parser.add_argument("--batch_size", type=int, default=16)
     parser.add_argument("--output_file", type=str, default="checkpoints/baseline_vs_intentformer.json")
+    
+    # Model scaling arguments to match trained checkpoints
+    parser.add_argument("--d_model", type=int, default=256)
+    parser.add_argument("--n_heads", type=int, default=8)
+    parser.add_argument("--n_layers", type=int, default=6)
+    parser.add_argument("--project_goal_once", action="store_true")
     args = parser.parse_args()
     
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -216,7 +222,10 @@ def main():
     print("Loading Baseline model...")
     ckpt_b = torch.load(args.baseline_ckpt, map_location=device, weights_only=False)
     vocab_size_b = ckpt_b["model_state_dict"]["wte.weight"].shape[0]
-    baseline = BaselineTransformer(vocab_size=vocab_size_b, d_model=256, n_heads=8, seq_len=256, n_layers=6).to(device)
+    baseline = BaselineTransformer(
+        vocab_size=vocab_size_b, d_model=args.d_model, n_heads=args.n_heads, 
+        seq_len=256, n_layers=args.n_layers
+    ).to(device)
     baseline.load_state_dict(ckpt_b["model_state_dict"])
     
     summary = {}
@@ -233,8 +242,9 @@ def main():
     ckpt_i = torch.load(args.intentformer_ckpt, map_location=device, weights_only=False)
     vocab_size_i = ckpt_i["model_state_dict"]["wte.weight"].shape[0]
     intentformer = IntentFormer(
-        vocab_size=vocab_size_i, d_model=256, n_heads=8, 
-        seq_len=256, prompt_len=128, decay_horizon=128, n_layers=6
+        vocab_size=vocab_size_i, d_model=args.d_model, n_heads=args.n_heads, 
+        seq_len=256, prompt_len=128, decay_horizon=128, n_layers=args.n_layers,
+        project_goal_once=args.project_goal_once
     ).to(device)
     intentformer.load_state_dict(ckpt_i["model_state_dict"])
     

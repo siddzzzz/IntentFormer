@@ -266,6 +266,12 @@ def main():
     parser.add_argument("--max_gen_len", type=int, default=128)
     parser.add_argument("--batch_size", type=int, default=16)
     parser.add_argument("--output_file", type=str, default="checkpoints/diagnostics_ablation_results.json")
+    
+    # Model scaling arguments to match trained checkpoints
+    parser.add_argument("--d_model", type=int, default=256)
+    parser.add_argument("--n_heads", type=int, default=8)
+    parser.add_argument("--n_layers", type=int, default=6)
+    parser.add_argument("--project_goal_once", action="store_true")
     args = parser.parse_args()
     
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -280,8 +286,9 @@ def main():
     vocab_size = ckpt["model_state_dict"]["wte.weight"].shape[0]
     
     model = IntentFormer(
-        vocab_size=vocab_size, d_model=256, n_heads=8, 
-        seq_len=256, prompt_len=128, decay_horizon=128, n_layers=6
+        vocab_size=vocab_size, d_model=args.d_model, n_heads=args.n_heads, 
+        seq_len=256, prompt_len=128, decay_horizon=128, n_layers=args.n_layers,
+        project_goal_once=args.project_goal_once
     )
     model.load_state_dict(ckpt["model_state_dict"])
     model = model.to(device)
