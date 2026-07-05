@@ -18,7 +18,7 @@ def set_seed(seed=42):
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
 
-def evaluate(model, dataloader, device, model_type, prompt_len):
+def evaluate(model, dataloader, device, model_type, prompt_len, model_dtype="float16"):
     model.eval()
     total_loss_lm = 0.0
     total_loss_goal = 0.0
@@ -30,8 +30,9 @@ def evaluate(model, dataloader, device, model_type, prompt_len):
     # Run evaluation on at most 100 validation batches to keep checkpointing fast
     max_eval_batches = 100
     
+    amp_dtype = torch.bfloat16 if model_dtype == "bfloat16" else torch.float16
     with torch.no_grad():
-        with torch.cuda.amp.autocast(enabled=(device.type == "cuda")):
+        with torch.amp.autocast(device_type="cuda", dtype=amp_dtype, enabled=(device.type == "cuda")):
             for batch in dataloader:
                 if total_batches >= max_eval_batches:
                     break
@@ -119,7 +120,8 @@ def main():
     parser.add_argument("--grad_checkpointing", action="store_true", help="Enable gradient checkpointing (saves massive activation VRAM)")
     parser.add_argument("--gradient_accumulation_steps", type=int, default=1, help="Number of gradient accumulation steps")
     parser.add_argument("--checkpoint_steps", type=int, default=7500, help="Save checkpoins and run validation evaluation every N steps")
-    parser.add_argument("--project_goal_once", action="store_true", help="Project the goal vector once at the model level instead of in every layer")
+    parser.add_argument("--compile", action="store_true", help="Compile model using torch.compile (PyTorch 2.0+ speedup)")
+    parser.add_argument("--dtype", type=str, default="float16", choices=["float16", "bfloat16"], help="AMP data type (float16 or bfloat16)")
     
     args = parser.parse_args()
     args.amp = not args.no_amp
@@ -196,8 +198,7 @@ def main():
             prompt_len=args.prompt_len,
             decay_horizon=args.decay_horizon,
             n_layers=args.n_layers,
-            dropout=0.1,
-            project_goal_once=args.project_goal_once
+            dropout=0.1
         )
         
     if checkpoint is not None:
@@ -209,6 +210,10 @@ def main():
         
     model = model.to(device)
     
+    if args.compile:
+        print("Compiling model using torch.compile...")
+        model = torch.compile(model)
+        
     # Wrap model in nn.DataParallel for Multi-GPU training
     if torch.cuda.device_count() > 1:
         print(f"Using {torch.cuda.device_count()} GPUs with nn.DataParallel!")
@@ -220,8 +225,9 @@ def main():
         optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
         print("Loaded optimizer state dict.")
         
-    # Initialize GradScaler
-    scaler = torch.cuda.amp.GradScaler(enabled=(device.type == "cuda" and args.amp))
+    # Initialize GradScaler (only enabled for float16, bfloat16 doesn't need scale-factor updates)
+    use_scaler = (device.type == "cuda" and args.amp and args.dtype == "float16")
+    scaler = torch.amp.GradScaler(enabled=use_scaler)
     if checkpoint is not None and "scaler_state_dict" in checkpoint:
         scaler.load_state_dict(checkpoint["scaler_state_dict"])
         print("Loaded GradScaler state dict.")
@@ -250,8 +256,9 @@ def main():
             input_ids = batch["input_ids"].to(device)
             labels = batch["labels"].to(device)
             
-            # Wrap forward pass in autocast for float16 mixed-precision
-            with torch.cuda.amp.autocast(enabled=(device.type == "cuda" and args.amp)):
+            # Wrap forward pass in autocast with correct dtype
+            amp_dtype = torch.bfloat16 if args.dtype == "bfloat16" else torch.float16
+            with torch.amp.autocast(device_type="cuda", dtype=amp_dtype, enabled=(device.type == "cuda" and args.amp)):
                 if args.model_type == "intentformer":
                     logits, aux_outputs = model(input_ids)
                     
@@ -302,7 +309,7 @@ def main():
                 if args.checkpoint_steps > 0 and global_step % args.checkpoint_steps == 0:
                     print(f"\n--- Step {global_step}: Running periodic evaluation and saving checkpoint ---")
                     model.eval()
-                    val_metrics = evaluate(model, dataloaders["val"], device, args.model_type, args.prompt_len)
+                    val_metrics = evaluate(model, dataloaders["val"], device, args.model_type, args.prompt_len, args.dtype)
                     val_loss_lm = val_metrics["loss_lm"]
                     val_ppl = val_metrics["perplexity"]
                     
@@ -384,7 +391,7 @@ def main():
             
         # Validation evaluation at end of epoch
         print("Evaluating on validation split...")
-        val_metrics = evaluate(model, dataloaders["val"], device, args.model_type, args.prompt_len)
+        val_metrics = evaluate(model, dataloaders["val"], device, args.model_type, args.prompt_len, args.dtype)
         
         val_loss_lm = val_metrics["loss_lm"]
         val_ppl = val_metrics["perplexity"]
