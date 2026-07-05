@@ -2,6 +2,7 @@ import os
 import urllib.request
 import zipfile
 import torch
+import numpy as np
 from torch.utils.data import Dataset, DataLoader
 import tiktoken
 
@@ -17,17 +18,18 @@ class WikiTextDataset(Dataset):
         self.token_ids = token_ids
         self.seq_len = seq_len
         self.prompt_len = prompt_len
+        self.start_sample_offset = 0
         
         # We need seq_len + 1 tokens to construct input and target for autoregressive LM
-        # Input: tokens[i : i + seq_len]
-        # Target: tokens[i + 1 : i + seq_len + 1]
         self.num_samples = (len(token_ids) - seq_len - 1) // seq_len
         
     def __len__(self):
-        return self.num_samples
+        remaining = self.num_samples - self.start_sample_offset
+        return max(0, remaining)
         
     def __getitem__(self, idx):
-        start_idx = idx * self.seq_len
+        actual_idx = idx + self.start_sample_offset
+        start_idx = actual_idx * self.seq_len
         end_idx = start_idx + self.seq_len
         
         # input_ids: shape (seq_len,)
@@ -36,12 +38,9 @@ class WikiTextDataset(Dataset):
         targets = self.token_ids[start_idx + 1:end_idx + 1].clone()
         
         # Create attention mask
-        # 1 for active tokens (all since we don't pad on cached wikitext chunks)
         attention_mask = torch.ones(self.seq_len, dtype=torch.long)
         
         # Labels for CrossEntropyLoss:
-        # We only want to compute LM loss on the response tokens (indices >= prompt_len - 1 in the target)
-        # For prompt tokens (indices < prompt_len - 1 in the target), set labels to -100 to ignore in loss
         labels = targets.clone()
         labels[:self.prompt_len - 1] = -100
         
@@ -50,6 +49,53 @@ class WikiTextDataset(Dataset):
             "attention_mask": attention_mask,
             "labels": labels
         }
+
+
+class SlimPajamaDataset(Dataset):
+    def __init__(self, bin_path, seq_len=256, prompt_len=128):
+        super().__init__()
+        self.bin_path = bin_path
+        self.seq_len = seq_len
+        self.prompt_len = prompt_len
+        self.start_sample_offset = 0
+        
+        if not os.path.exists(bin_path):
+            raise FileNotFoundError(
+                f"Binary file not found at {bin_path}. "
+                "Please run `python src/prepare_slimpajama.py` first to generate it."
+            )
+            
+        file_size = os.path.getsize(bin_path)
+        # uint16 is 2 bytes per token
+        self.total_tokens = file_size // 2
+        self.num_samples = (self.total_tokens - seq_len - 1) // seq_len
+        self.tokens = np.memmap(bin_path, dtype=np.uint16, mode='r')
+        
+    def __len__(self):
+        remaining = self.num_samples - self.start_sample_offset
+        return max(0, remaining)
+        
+    def __getitem__(self, idx):
+        actual_idx = idx + self.start_sample_offset
+        start_idx = actual_idx * self.seq_len
+        end_idx = start_idx + self.seq_len
+        
+        chunk = self.tokens[start_idx : end_idx + 1]
+        
+        input_ids = torch.from_numpy(chunk[:self.seq_len].astype(np.int64))
+        targets = torch.from_numpy(chunk[1:self.seq_len + 1].astype(np.int64))
+        
+        attention_mask = torch.ones(self.seq_len, dtype=torch.long)
+        
+        labels = targets.clone()
+        labels[:self.prompt_len - 1] = -100
+        
+        return {
+            "input_ids": input_ids,
+            "attention_mask": attention_mask,
+            "labels": labels
+        }
+
 
 def download_file(url, dest_path):
     import ssl
@@ -65,6 +111,7 @@ def download_file(url, dest_path):
     with urllib.request.urlopen(req, context=context) as response, open(dest_path, 'wb') as out_file:
         out_file.write(response.read())
     print("Download completed.")
+
 
 def get_or_prepare_data(data_dir="data", dataset_name="wikitext-103", seq_len=256, prompt_len=128):
     raw_dir = os.path.join(data_dir, "raw")
@@ -142,6 +189,18 @@ def get_or_prepare_data(data_dir="data", dataset_name="wikitext-103", seq_len=25
                 print(f"Loading cached tokens for {split} split...")
                 tokenized_data[split] = torch.load(cached_path, weights_only=True)
                 
+    elif dataset_name == "slimpajama":
+        # Expect binary files in the data directory
+        train_bin = os.path.join(data_dir, "slimpajama", "train.bin")
+        val_bin = os.path.join(data_dir, "slimpajama", "val.bin")
+        
+        datasets = {
+            "train": SlimPajamaDataset(train_bin, seq_len=seq_len, prompt_len=prompt_len),
+            "val": SlimPajamaDataset(val_bin if os.path.exists(val_bin) else train_bin, seq_len=seq_len, prompt_len=prompt_len),
+            "test": SlimPajamaDataset(val_bin if os.path.exists(val_bin) else train_bin, seq_len=seq_len, prompt_len=prompt_len)
+        }
+        return datasets, enc.n_vocab
+        
     else:
         raise ValueError(f"Unknown dataset_name: {dataset_name}")
         
@@ -153,8 +212,16 @@ def get_or_prepare_data(data_dir="data", dataset_name="wikitext-103", seq_len=25
     
     return datasets, enc.n_vocab
 
-def get_dataloaders(data_dir="data", dataset_name="wikitext-103", batch_size=16, seq_len=256, prompt_len=128):
+
+def get_dataloaders(data_dir="data", dataset_name="wikitext-103", batch_size=16, seq_len=256, prompt_len=128, start_step=0, gradient_accumulation_steps=1):
     datasets, vocab_size = get_or_prepare_data(data_dir, dataset_name, seq_len, prompt_len)
+    
+    # If resuming, set the dataset offset to avoid repeating samples
+    if start_step > 0:
+        start_sample_offset = start_step * batch_size * gradient_accumulation_steps
+        if hasattr(datasets["train"], "start_sample_offset"):
+            datasets["train"].start_sample_offset = start_sample_offset
+            print(f"Resuming dataset: set starting offset to {start_sample_offset:,} samples.")
     
     # Optimize dataloading performance for GPUs (Kaggle T4)
     import platform
@@ -164,13 +231,17 @@ def get_dataloaders(data_dir="data", dataset_name="wikitext-103", batch_size=16,
     num_workers = 0 if is_windows else (2 if use_cuda else 0)
     pin_memory = True if use_cuda else False
     
+    # Don't shuffle SlimPajama to ensure exact resuming and non-repetition of samples
+    shuffle_train = (dataset_name != "slimpajama")
+    
     dataloaders = {
-        "train": DataLoader(datasets["train"], batch_size=batch_size, shuffle=True, drop_last=True, num_workers=num_workers, pin_memory=pin_memory),
+        "train": DataLoader(datasets["train"], batch_size=batch_size, shuffle=shuffle_train, drop_last=True, num_workers=num_workers, pin_memory=pin_memory),
         "val": DataLoader(datasets["val"], batch_size=batch_size, shuffle=False, drop_last=False, num_workers=num_workers, pin_memory=pin_memory),
         "test": DataLoader(datasets["test"], batch_size=batch_size, shuffle=False, drop_last=False, num_workers=num_workers, pin_memory=pin_memory)
     }
     
     return dataloaders, vocab_size
+
 
 if __name__ == "__main__":
     # Test data preparation with wikitext-2 for quick run
