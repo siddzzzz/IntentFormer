@@ -38,13 +38,19 @@ class CausalSelfAttention(nn.Module):
         k = self.k_proj(x).view(B, N, self.n_heads, self.d_head).transpose(1, 2) # (B, n_heads, N, d_head)
         v = self.v_proj(x).view(B, N, self.n_heads, self.d_head).transpose(1, 2) # (B, n_heads, N, d_head)
         
-        # Use PyTorch's native scaled_dot_product_attention (automatically uses FlashAttention-2 on modern GPUs like L4)
-        out = F.scaled_dot_product_attention(
-            q, k, v,
-            attn_mask=None,
-            dropout_p=self.attn_dropout.p if self.training else 0.0,
-            is_causal=True
-        )
+        # Compute attention scores
+        scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(self.d_head) # (B, n_heads, N, N)
+        
+        # Apply causal mask
+        scores = scores.masked_fill(self.bias[:, :, :N, :N] == 0, float('-inf'))
+        
+        # Softmax and attention weights
+        weights = F.softmax(scores, dim=-1)
+        weights = self.attn_dropout(weights)
+        
+        # Compute output
+        out = torch.matmul(weights, v) # (B, n_heads, N, d_head)
+        out = out.transpose(1, 2).contiguous().view(B, N, d) # (B, N, d)
         
         # Projection and residual dropout
         out = self.resid_dropout(self.out_proj(out))
