@@ -161,18 +161,29 @@ def evaluate_model(model, dataloader, enc, args, model_type, device, prompts_ten
 
 def main():
     parser = argparse.ArgumentParser(description="Evaluate Baseline Transformer vs IntentFormer")
-    parser.add_argument("--baseline_ckpt", type=str, default="checkpoints/baseline_/best.pt")
-    parser.add_argument("--intentformer_ckpt", type=str, default="checkpoints/intentformer/best.pt")
+    parser.add_argument("--baseline_ckpt", type=str, default=None)
+    parser.add_argument("--intentformer_ckpt", type=str, default=None)
     parser.add_argument("--dataset", type=str, default="wikitext-103", choices=["wikitext-2", "wikitext-103"])
     parser.add_argument("--num_samples", type=int, default=32)
     parser.add_argument("--max_gen_len", type=int, default=64)
     parser.add_argument("--batch_size", type=int, default=16)
     parser.add_argument("--output_file", type=str, default="checkpoints/baseline_vs_intentformer.json")
+    # Shape arguments
+    parser.add_argument("--d_model", type=int, default=256)
+    parser.add_argument("--n_heads", type=int, default=8)
+    parser.add_argument("--n_layers", type=int, default=6)
     args = parser.parse_args()
     
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Using device: {device}")
     
+    run_baseline = args.baseline_ckpt is not None and os.path.exists(args.baseline_ckpt)
+    run_intentformer = args.intentformer_ckpt is not None and os.path.exists(args.intentformer_ckpt)
+    
+    if not run_baseline and not run_intentformer:
+        print("Error: Please specify at least one valid checkpoint with --baseline_ckpt or --intentformer_ckpt.")
+        return
+        
     print("Loading external evaluation models (SBERT and ROUGE)...")
     sbert_model = SentenceTransformer('all-MiniLM-L6-v2', device='cpu')
     scorer = rouge_scorer.RougeScorer(['rougeL'], use_stemmer=True)
@@ -184,10 +195,6 @@ def main():
     dataloaders, _ = get_dataloaders(dataset_name=args.dataset, batch_size=args.batch_size, splits=["val"])
     val_loader = dataloaders["val"]
     
-    if not os.path.exists(args.baseline_ckpt) or not os.path.exists(args.intentformer_ckpt):
-        print(f"Error: Make sure both {args.baseline_ckpt} and {args.intentformer_ckpt} checkpoints exist.")
-        return
-        
     # Gather prompts first so both models evaluate on exactly the same data
     prompts_tensors = []
     gts_tokens = []
@@ -212,58 +219,79 @@ def main():
                 if total_collected >= args.num_samples:
                     break
                     
-    # ================== BASELINE EVALUATION ==================
-    print("Loading Baseline model...")
-    ckpt_b = torch.load(args.baseline_ckpt, map_location=device, weights_only=False)
-    vocab_size_b = ckpt_b["model_state_dict"]["wte.weight"].shape[0]
-    baseline = BaselineTransformer(vocab_size=vocab_size_b, d_model=256, n_heads=8, seq_len=256, n_layers=6).to(device)
-    baseline.load_state_dict(ckpt_b["model_state_dict"])
-    
     summary = {}
-    summary["baseline"] = evaluate_model(baseline, val_loader, enc, args, "baseline", device, prompts_tensors, gts_tokens, sbert_model, scorer)
     
-    # Delete Baseline to free VRAM completely
-    del baseline
-    del ckpt_b
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
-    
+    # ================== BASELINE EVALUATION ==================
+    if run_baseline:
+        print("\nLoading Baseline model...")
+        ckpt_b = torch.load(args.baseline_ckpt, map_location=device, weights_only=False)
+        vocab_size_b = ckpt_b["model_state_dict"]["wte.weight"].shape[0]
+        baseline = BaselineTransformer(vocab_size=vocab_size_b, d_model=args.d_model, n_heads=args.n_heads, seq_len=256, n_layers=args.n_layers).to(device)
+        baseline.load_state_dict(ckpt_b["model_state_dict"])
+        
+        summary["baseline"] = evaluate_model(baseline, val_loader, enc, args, "baseline", device, prompts_tensors, gts_tokens, sbert_model, scorer)
+        
+        # Delete Baseline to free VRAM completely
+        del baseline
+        del ckpt_b
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+            
     # ================== INTENTFORMER EVALUATION ==================
-    print("\nLoading IntentFormer model...")
-    ckpt_i = torch.load(args.intentformer_ckpt, map_location=device, weights_only=False)
-    vocab_size_i = ckpt_i["model_state_dict"]["wte.weight"].shape[0]
-    intentformer = IntentFormer(
-        vocab_size=vocab_size_i, d_model=256, n_heads=8, 
-        seq_len=256, prompt_len=128, decay_horizon=128, n_layers=6
-    ).to(device)
-    intentformer.load_state_dict(ckpt_i["model_state_dict"])
-    
-    summary["intentformer"] = evaluate_model(intentformer, val_loader, enc, args, "intentformer", device, prompts_tensors, gts_tokens, sbert_model, scorer)
-    
-    # Clean up
-    del intentformer
-    del ckpt_i
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+    if run_intentformer:
+        print("\nLoading IntentFormer model...")
+        ckpt_i = torch.load(args.intentformer_ckpt, map_location=device, weights_only=False)
+        vocab_size_i = ckpt_i["model_state_dict"]["wte.weight"].shape[0]
+        intentformer = IntentFormer(
+            vocab_size=vocab_size_i, d_model=args.d_model, n_heads=args.n_heads, 
+            seq_len=256, prompt_len=128, decay_horizon=128, n_layers=args.n_layers
+        ).to(device)
+        intentformer.load_state_dict(ckpt_i["model_state_dict"])
+        
+        summary["intentformer"] = evaluate_model(intentformer, val_loader, enc, args, "intentformer", device, prompts_tensors, gts_tokens, sbert_model, scorer)
+        
+        # Clean up
+        del intentformer
+        del ckpt_i
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
-    # Save and Print Results
+    # Save Results
     os.makedirs(os.path.dirname(args.output_file), exist_ok=True)
     with open(args.output_file, "w") as f:
         json.dump(summary, f, indent=4)
-    print(f"\nSaved detailed comparison to {args.output_file}")
+    print(f"\nSaved detailed metrics to {args.output_file}")
     
-    print("\n" + "=" * 90)
-    print(f"{'Metric':<28} | {'Baseline Model':<25} | {'IntentFormer Model':<25}")
-    print("-" * 90)
-    print(f"{'Val Loss (Response)':<28} | {summary['baseline']['val_loss']:<25.4f} | {summary['intentformer']['val_loss']:<25.4f}")
-    print(f"{'Val Perplexity (PPL)':<28} | {summary['baseline']['val_perplexity']:<25.2f} | {summary['intentformer']['val_perplexity']:<25.2f}")
-    print(f"{'Distinct-2 (Diversity)':<28} | {summary['baseline']['distinct_2']:<25.4f} | {summary['intentformer']['distinct_2']:<25.4f}")
-    print(f"{'Self-BLEU-2 (Repetition)':<28} | {summary['baseline']['self_bleu']:<25.4f} | {summary['intentformer']['self_bleu']:<25.4f}")
-    print(f"{'Shannon Entropy':<28} | {summary['baseline']['entropy']:<25.3f} | {summary['intentformer']['entropy']:<25.3f}")
-    print(f"{'Naive WTE Semantic Sim':<28} | {summary['baseline']['semantic_alignment_wte']:<25.4f} | {summary['intentformer']['semantic_alignment_wte']:<25.4f}")
-    print(f"{'SBERT Semantic Sim':<28} | {summary['baseline']['sbert_similarity']:<25.4f} | {summary['intentformer']['sbert_similarity']:<25.4f}")
-    print(f"{'ROUGE-L Score (Overlap)':<28} | {summary['baseline']['rouge_l']:<25.4f} | {summary['intentformer']['rouge_l']:<25.4f}")
-    print("=" * 90)
+    # Print Results in a clean dynamic table
+    print("\n" + "=" * 80)
+    header_str = f"{'Metric':<28}"
+    if run_baseline:
+        header_str += f" | {'Baseline Model':<20}"
+    if run_intentformer:
+        header_str += f" | {'IntentFormer Model':<20}"
+    print(header_str)
+    print("-" * len(header_str))
+    
+    metrics_keys = [
+        ("Val Loss (Response)", "val_loss", ".4f"),
+        ("Val Perplexity (PPL)", "val_perplexity", ".2f"),
+        ("Distinct-2 (Diversity)", "distinct_2", ".4f"),
+        ("Self-BLEU-2 (Repetition)", "self_bleu", ".4f"),
+        ("Shannon Entropy", "entropy", ".3f"),
+        ("Naive WTE Semantic Sim", "semantic_alignment_wte", ".4f"),
+        ("SBERT Semantic Sim", "sbert_similarity", ".4f"),
+        ("ROUGE-L Score (Overlap)", "rouge_l", ".4f"),
+    ]
+    for label, key, fmt in metrics_keys:
+        row_str = f"{label:<28}"
+        if run_baseline:
+            val = summary["baseline"][key]
+            row_str += f" | {val:<20{fmt}}"
+        if run_intentformer:
+            val = summary["intentformer"][key]
+            row_str += f" | {val:<20{fmt}}"
+        print(row_str)
+    print("=" * len(header_str))
 
 if __name__ == "__main__":
     main()

@@ -120,13 +120,17 @@ def generate_intentformer(model, prompt_ids, max_gen_len, temperature, top_k, re
 def main():
     parser = argparse.ArgumentParser(description="Generate text using Baseline vs IntentFormer")
     parser.add_argument("--prompt", type=str, default="The future of artificial intelligence in scientific research is")
-    parser.add_argument("--baseline_ckpt", type=str, default="checkpoints/baseline/best.pt")
-    parser.add_argument("--intentformer_ckpt", type=str, default="checkpoints/intentformer/best.pt")
+    parser.add_argument("--baseline_ckpt", type=str, default=None)
+    parser.add_argument("--intentformer_ckpt", type=str, default=None)
     parser.add_argument("--max_len", type=int, default=128)
     parser.add_argument("--repetition_penalty", type=float, default=1.2)
     parser.add_argument("--temperature", type=float, default=0.7)
     parser.add_argument("--top_k", type=int, default=50)
     parser.add_argument("--seed", type=int, default=42)
+    # Shape arguments
+    parser.add_argument("--d_model", type=int, default=256)
+    parser.add_argument("--n_heads", type=int, default=8)
+    parser.add_argument("--n_layers", type=int, default=6)
     args = parser.parse_args()
     
     set_seed(args.seed)
@@ -151,13 +155,13 @@ def main():
     prompt_tensor = torch.tensor([prompt_tokens], dtype=torch.long, device=device)
     
     # Load and generate Baseline
-    if os.path.exists(args.baseline_ckpt):
+    if args.baseline_ckpt and os.path.exists(args.baseline_ckpt):
         print(f"\nLoading Baseline model from {args.baseline_ckpt}...")
         ckpt = torch.load(args.baseline_ckpt, map_location=device, weights_only=False)
         # Infer vocab size from embedding weights
         vocab_size = ckpt["model_state_dict"]["wte.weight"].shape[0]
         
-        baseline = BaselineTransformer(vocab_size=vocab_size, d_model=256, n_heads=8, seq_len=256, n_layers=6)
+        baseline = BaselineTransformer(vocab_size=vocab_size, d_model=args.d_model, n_heads=args.n_heads, seq_len=256, n_layers=args.n_layers)
         baseline.load_state_dict(ckpt["model_state_dict"])
         baseline = baseline.to(device)
         
@@ -171,18 +175,18 @@ def main():
         print("BASELINE GENERATED TEXT:")
         safe_print(baseline_text)
         print("-" * 50)
-    else:
+    elif args.baseline_ckpt:
         print(f"Baseline checkpoint not found at {args.baseline_ckpt}, skipping baseline generation.")
         
     # Load and generate IntentFormer
-    if os.path.exists(args.intentformer_ckpt):
+    if args.intentformer_ckpt and os.path.exists(args.intentformer_ckpt):
         print(f"\nLoading IntentFormer model from {args.intentformer_ckpt}...")
         ckpt = torch.load(args.intentformer_ckpt, map_location=device, weights_only=False)
         vocab_size = ckpt["model_state_dict"]["wte.weight"].shape[0]
         
         intentformer = IntentFormer(
-            vocab_size=vocab_size, d_model=256, n_heads=8, 
-            seq_len=256, prompt_len=128, decay_horizon=128, n_layers=6
+            vocab_size=vocab_size, d_model=args.d_model, n_heads=args.n_heads, 
+            seq_len=256, prompt_len=128, decay_horizon=128, n_layers=args.n_layers
         )
         intentformer.load_state_dict(ckpt["model_state_dict"])
         intentformer = intentformer.to(device)
@@ -192,14 +196,12 @@ def main():
             intentformer, prompt_tensor, args.max_len, 
             args.temperature, args.top_k, args.repetition_penalty, device
         )
-        # Decode only the response portion to compare properly, or decodes full sequence
-        # The prompt is padded/sliced to 128 inside generate_intentformer
         intentformer_text = enc.decode(intentformer_tokens)
         print("-" * 50)
         print("INTENTFORMER GENERATED TEXT:")
         safe_print(intentformer_text)
         print("-" * 50)
-    else:
+    elif args.intentformer_ckpt:
         print(f"IntentFormer checkpoint not found at {args.intentformer_ckpt}, skipping intentformer generation.")
 
 if __name__ == "__main__":
