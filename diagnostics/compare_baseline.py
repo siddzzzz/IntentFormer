@@ -163,7 +163,7 @@ def main():
     parser = argparse.ArgumentParser(description="Evaluate Baseline Transformer vs IntentFormer")
     parser.add_argument("--baseline_ckpt", type=str, default=None)
     parser.add_argument("--intentformer_ckpt", type=str, default=None)
-    parser.add_argument("--dataset", type=str, default="wikitext-103", choices=["wikitext-2", "wikitext-103"])
+    parser.add_argument("--dataset", type=str, default="wikitext-103", choices=["wikitext-2", "wikitext-103", "slimpajama"])
     parser.add_argument("--num_samples", type=int, default=32)
     parser.add_argument("--max_gen_len", type=int, default=64)
     parser.add_argument("--batch_size", type=int, default=16)
@@ -177,6 +177,16 @@ def main():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Using device: {device}")
     
+    def clean_state_dict(state_dict):
+        new_state_dict = {}
+        for k, v in state_dict.items():
+            if k.startswith("_orig_mod."):
+                k = k[len("_orig_mod."):]
+            if k.startswith("module."):
+                k = k[len("module."):]
+            new_state_dict[k] = v
+        return new_state_dict
+
     run_baseline = args.baseline_ckpt is not None and os.path.exists(args.baseline_ckpt)
     run_intentformer = args.intentformer_ckpt is not None and os.path.exists(args.intentformer_ckpt)
     
@@ -225,9 +235,10 @@ def main():
     if run_baseline:
         print("\nLoading Baseline model...")
         ckpt_b = torch.load(args.baseline_ckpt, map_location=device, weights_only=False)
-        vocab_size_b = ckpt_b["model_state_dict"]["wte.weight"].shape[0]
+        state_dict_b = clean_state_dict(ckpt_b["model_state_dict"])
+        vocab_size_b = state_dict_b["wte.weight"].shape[0]
         baseline = BaselineTransformer(vocab_size=vocab_size_b, d_model=args.d_model, n_heads=args.n_heads, seq_len=256, n_layers=args.n_layers).to(device)
-        baseline.load_state_dict(ckpt_b["model_state_dict"])
+        baseline.load_state_dict(state_dict_b)
         
         summary["baseline"] = evaluate_model(baseline, val_loader, enc, args, "baseline", device, prompts_tensors, gts_tokens, sbert_model, scorer)
         
@@ -241,12 +252,13 @@ def main():
     if run_intentformer:
         print("\nLoading IntentFormer model...")
         ckpt_i = torch.load(args.intentformer_ckpt, map_location=device, weights_only=False)
-        vocab_size_i = ckpt_i["model_state_dict"]["wte.weight"].shape[0]
+        state_dict_i = clean_state_dict(ckpt_i["model_state_dict"])
+        vocab_size_i = state_dict_i["wte.weight"].shape[0]
         intentformer = IntentFormer(
             vocab_size=vocab_size_i, d_model=args.d_model, n_heads=args.n_heads, 
             seq_len=256, prompt_len=128, decay_horizon=128, n_layers=args.n_layers
         ).to(device)
-        intentformer.load_state_dict(ckpt_i["model_state_dict"])
+        intentformer.load_state_dict(state_dict_i)
         
         summary["intentformer"] = evaluate_model(intentformer, val_loader, enc, args, "intentformer", device, prompts_tensors, gts_tokens, sbert_model, scorer)
         
