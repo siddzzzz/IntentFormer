@@ -202,7 +202,16 @@ def main():
         )
         
     if checkpoint is not None:
-        model.load_state_dict(checkpoint["model_state_dict"])
+        def clean_state_dict(state_dict):
+            new_state_dict = {}
+            for k, v in state_dict.items():
+                if k.startswith("_orig_mod."):
+                    k = k[len("_orig_mod."):]
+                if k.startswith("module."):
+                    k = k[len("module."):]
+                new_state_dict[k] = v
+            return new_state_dict
+        model.load_state_dict(clean_state_dict(checkpoint["model_state_dict"]))
         
     if args.grad_checkpointing:
         print("Enabling gradient checkpointing...")
