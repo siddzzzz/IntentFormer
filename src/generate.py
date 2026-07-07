@@ -135,6 +135,16 @@ def main():
     
     set_seed(args.seed)
     
+    def clean_state_dict(state_dict):
+        new_state_dict = {}
+        for k, v in state_dict.items():
+            if k.startswith("_orig_mod."):
+                k = k[len("_orig_mod."):]
+            if k.startswith("module."):
+                k = k[len("module."):]
+            new_state_dict[k] = v
+        return new_state_dict
+        
     def safe_print(text):
         import sys
         try:
@@ -158,11 +168,12 @@ def main():
     if args.baseline_ckpt and os.path.exists(args.baseline_ckpt):
         print(f"\nLoading Baseline model from {args.baseline_ckpt}...")
         ckpt = torch.load(args.baseline_ckpt, map_location=device, weights_only=False)
+        state_dict = clean_state_dict(ckpt["model_state_dict"])
         # Infer vocab size from embedding weights
-        vocab_size = ckpt["model_state_dict"]["wte.weight"].shape[0]
+        vocab_size = state_dict["wte.weight"].shape[0]
         
         baseline = BaselineTransformer(vocab_size=vocab_size, d_model=args.d_model, n_heads=args.n_heads, seq_len=256, n_layers=args.n_layers)
-        baseline.load_state_dict(ckpt["model_state_dict"])
+        baseline.load_state_dict(state_dict)
         baseline = baseline.to(device)
         
         print("Generating with Baseline Transformer...")
@@ -182,13 +193,14 @@ def main():
     if args.intentformer_ckpt and os.path.exists(args.intentformer_ckpt):
         print(f"\nLoading IntentFormer model from {args.intentformer_ckpt}...")
         ckpt = torch.load(args.intentformer_ckpt, map_location=device, weights_only=False)
-        vocab_size = ckpt["model_state_dict"]["wte.weight"].shape[0]
+        state_dict = clean_state_dict(ckpt["model_state_dict"])
+        vocab_size = state_dict["wte.weight"].shape[0]
         
         intentformer = IntentFormer(
             vocab_size=vocab_size, d_model=args.d_model, n_heads=args.n_heads, 
             seq_len=256, prompt_len=128, decay_horizon=128, n_layers=args.n_layers
         )
-        intentformer.load_state_dict(ckpt["model_state_dict"])
+        intentformer.load_state_dict(state_dict)
         intentformer = intentformer.to(device)
         
         print("Generating with IntentFormer...")
