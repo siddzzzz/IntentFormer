@@ -73,21 +73,22 @@ def evaluate_val_perplexity(model, dataloader, model_type, device, num_batches=3
     criterion = nn.CrossEntropyLoss(ignore_index=-100)
     
     with torch.no_grad():
-        for batch in dataloader:
-            if total_batches >= num_batches:
-                break
-            input_ids = batch["input_ids"].to(device)
-            labels = batch["labels"].to(device)
-            
-            if model_type == "intentformer":
-                logits, _ = model(input_ids)
-            else:
-                logits, _ = model(input_ids)
+        with torch.cuda.amp.autocast(enabled=torch.cuda.is_available()):
+            for batch in dataloader:
+                if total_batches >= num_batches:
+                    break
+                input_ids = batch["input_ids"].to(device)
+                labels = batch["labels"].to(device)
                 
-            loss = criterion(logits.view(-1, logits.size(-1)), labels.view(-1))
-            total_loss += loss.item()
-            total_batches += 1
-            
+                if model_type == "intentformer":
+                    logits, _ = model(input_ids)
+                else:
+                    logits, _ = model(input_ids)
+                    
+                loss = criterion(logits.view(-1, logits.size(-1)), labels.view(-1))
+                total_loss += loss.item()
+                total_batches += 1
+                
     avg_loss = total_loss / total_batches
     perplexity = math.exp(min(avg_loss, 100))
     return avg_loss, perplexity
@@ -103,50 +104,51 @@ def evaluate_model(model, dataloader, enc, args, model_type, device, prompts_ten
         "semantic_alignment_wte": [], "sbert_similarity": [], "rouge_l": []
     }
     
-    for i in range(len(prompts_tensors)):
-        prompt_tensor = prompts_tensors[i]
-        gt_tokens = gts_tokens[i]
-        
-        if model_type == "intentformer":
-            gen = generate_intentformer(
-                model, prompt_tensor, args.max_gen_len, 
-                temperature=0.7, top_k=50, repetition_penalty=1.2, device=device
-            )
-        else:
-            gen = generate_baseline(
-                model, prompt_tensor, args.max_gen_len, 
-                temperature=0.7, top_k=50, repetition_penalty=1.2, device=device
-            )
-            
-        gen_response = gen[prompt_tensor.size(1):]
-        
-        metrics["distinct_2"].append(calculate_distinct_n(gen_response, n=2))
-        metrics["self_bleu"].append(calculate_self_bleu(gen_response, enc, n=2))
-        metrics["entropy"].append(calculate_entropy(gen_response))
-        metrics["semantic_alignment_wte"].append(
-            calculate_semantic_alignment(model, gen_response, gt_tokens, device)
-        )
-        
-        # New Advanced Metrics
-        gen_text = enc.decode(gen_response).strip()
-        gt_text = enc.decode(gt_tokens).strip()
-        
-        if gen_text and gt_text:
-            rouge_score = scorer.score(gt_text, gen_text)['rougeL'].fmeasure
-            metrics["rouge_l"].append(rouge_score)
-            
-            with torch.no_grad():
-                # run on CPU to avoid VRAM overload
-                emb_gen = sbert_model.encode(gen_text, convert_to_tensor=True, device='cpu', show_progress_bar=False)
-                emb_gt = sbert_model.encode(gt_text, convert_to_tensor=True, device='cpu', show_progress_bar=False)
-                sbert_sim = F.cosine_similarity(emb_gen.unsqueeze(0), emb_gt.unsqueeze(0)).item()
-                metrics["sbert_similarity"].append(sbert_sim)
-        else:
-            metrics["rouge_l"].append(0.0)
-            metrics["sbert_similarity"].append(0.0)
-            
-        if (i + 1) % 5 == 0 or (i + 1) == len(prompts_tensors):
-            print(f"Processed {i + 1}/{len(prompts_tensors)} samples...")
+    with torch.no_grad():
+        with torch.cuda.amp.autocast(enabled=torch.cuda.is_available()):
+            for i in range(len(prompts_tensors)):
+                prompt_tensor = prompts_tensors[i]
+                gt_tokens = gts_tokens[i]
+                
+                if model_type == "intentformer":
+                    gen = generate_intentformer(
+                        model, prompt_tensor, args.max_gen_len, 
+                        temperature=0.7, top_k=50, repetition_penalty=1.2, device=device
+                    )
+                else:
+                    gen = generate_baseline(
+                        model, prompt_tensor, args.max_gen_len, 
+                        temperature=0.7, top_k=50, repetition_penalty=1.2, device=device
+                    )
+                    
+                gen_response = gen[prompt_tensor.size(1):]
+                
+                metrics["distinct_2"].append(calculate_distinct_n(gen_response, n=2))
+                metrics["self_bleu"].append(calculate_self_bleu(gen_response, enc, n=2))
+                metrics["entropy"].append(calculate_entropy(gen_response))
+                metrics["semantic_alignment_wte"].append(
+                    calculate_semantic_alignment(model, gen_response, gt_tokens, device)
+                )
+                
+                # New Advanced Metrics
+                gen_text = enc.decode(gen_response).strip()
+                gt_text = enc.decode(gt_tokens).strip()
+                
+                if gen_text and gt_text:
+                    rouge_score = scorer.score(gt_text, gen_text)['rougeL'].fmeasure
+                    metrics["rouge_l"].append(rouge_score)
+                    
+                    # run on CPU to avoid VRAM overload
+                    emb_gen = sbert_model.encode(gen_text, convert_to_tensor=True, device='cpu', show_progress_bar=False)
+                    emb_gt = sbert_model.encode(gt_text, convert_to_tensor=True, device='cpu', show_progress_bar=False)
+                    sbert_sim = F.cosine_similarity(emb_gen.unsqueeze(0), emb_gt.unsqueeze(0)).item()
+                    metrics["sbert_similarity"].append(sbert_sim)
+                else:
+                    metrics["rouge_l"].append(0.0)
+                    metrics["sbert_similarity"].append(0.0)
+                    
+                if (i + 1) % 5 == 0 or (i + 1) == len(prompts_tensors):
+                    print(f"Processed {i + 1}/{len(prompts_tensors)} samples...")
             
     return {
         "val_loss": loss,
