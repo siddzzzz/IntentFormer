@@ -123,19 +123,20 @@ def main():
                 # 1. Evaluate perplexity on the response region
                 for batch in batches:
                     input_ids = batch["input_ids"].to(device)
-                    # Create custom labels matching this prompt length
-                    # Everything up to p_len is masked (labels = -100), response tokens are active
-                    labels = input_ids.clone()
-                    labels[:, :p_len] = -100
                     
                     # Forward pass
                     logits, _ = model(input_ids, prompt_len=p_len)
                     
-                    loss = criterion(logits.view(-1, logits.size(-1)), labels.view(-1))
-                    total_loss += loss.item() * (labels != -100).sum().item()
-                    total_tokens += (labels != -100).sum().item()
+                    # Align logits and targets:
+                    # logits[:, p_len-1:-1, :] predicts input_ids[:, p_len:]
+                    eval_logits = logits[:, p_len-1:-1, :].reshape(-1, logits.size(-1))
+                    eval_targets = input_ids[:, p_len:].reshape(-1)
                     
-                    del logits, input_ids, labels
+                    loss = criterion(eval_logits, eval_targets)
+                    total_loss += loss.item() * eval_targets.numel()
+                    total_tokens += eval_targets.numel()
+                    
+                    del logits, input_ids
                     
                 avg_loss = total_loss / total_tokens if total_tokens > 0 else 0.0
                 ppl = math.exp(min(avg_loss, 100))
