@@ -261,11 +261,15 @@ def aggregate_ablation_diagnostics(model, dataloader, enc, num_samples=32, max_g
 def main():
     parser = argparse.ArgumentParser(description="Run Diagnostics & Ablation Study on IntentFormer")
     parser.add_argument("--ckpt", type=str, default="checkpoints/intentformer/best.pt")
-    parser.add_argument("--dataset", type=str, default="wikitext-103", choices=["wikitext-2", "wikitext-103"])
+    parser.add_argument("--dataset", type=str, default="wikitext-103", choices=["wikitext-2", "wikitext-103", "slimpajama"])
     parser.add_argument("--num_samples", type=int, default=32)
     parser.add_argument("--max_gen_len", type=int, default=128)
     parser.add_argument("--batch_size", type=int, default=16)
     parser.add_argument("--output_file", type=str, default="checkpoints/diagnostics_ablation_results.json")
+    # Shape arguments
+    parser.add_argument("--d_model", type=int, default=256)
+    parser.add_argument("--n_heads", type=int, default=8)
+    parser.add_argument("--n_layers", type=int, default=6)
     args = parser.parse_args()
     
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -275,15 +279,26 @@ def main():
         print(f"Error: Trained checkpoint not found at {args.ckpt}. Please train a model first.")
         return
         
+    def clean_state_dict(state_dict):
+        new_state_dict = {}
+        for k, v in state_dict.items():
+            if k.startswith("_orig_mod."):
+                k = k[len("_orig_mod."):]
+            if k.startswith("module."):
+                k = k[len("module."):]
+            new_state_dict[k] = v
+        return new_state_dict
+
     print(f"Loading IntentFormer model from {args.ckpt}...")
     ckpt = torch.load(args.ckpt, map_location=device, weights_only=False)
-    vocab_size = ckpt["model_state_dict"]["wte.weight"].shape[0]
+    state_dict = clean_state_dict(ckpt["model_state_dict"])
+    vocab_size = state_dict["wte.weight"].shape[0]
     
     model = IntentFormer(
-        vocab_size=vocab_size, d_model=256, n_heads=8, 
-        seq_len=256, prompt_len=128, decay_horizon=128, n_layers=6
+        vocab_size=vocab_size, d_model=args.d_model, n_heads=args.n_heads, 
+        seq_len=256, prompt_len=128, decay_horizon=128, n_layers=args.n_layers
     )
-    model.load_state_dict(ckpt["model_state_dict"])
+    model.load_state_dict(state_dict)
     model = model.to(device)
     
     enc = tiktoken.get_encoding("gpt2")
@@ -292,20 +307,23 @@ def main():
     dataloaders, _ = get_dataloaders(dataset_name=args.dataset, batch_size=args.batch_size, splits=["val"])
     val_loader = dataloaders["val"]
     
-    # Run ablation metrics aggregation
-    results = aggregate_ablation_diagnostics(
-        model=model, 
-        dataloader=val_loader, 
-        enc=enc, 
-        num_samples=args.num_samples, 
-        max_gen_len=args.max_gen_len,
-        device=device
-    )
-    
-    # Run perplexity diagnostics
-    print("Evaluating perplexity under different goal configurations...")
-    ppl_results = evaluate_perplexity_ablation(model, val_loader, device)
-    
+    # Run evaluations inside autocast context to prevent local GPU VRAM Out Of Memory
+    with torch.no_grad():
+        with torch.cuda.amp.autocast(enabled=torch.cuda.is_available()):
+            # Run ablation metrics aggregation
+            results = aggregate_ablation_diagnostics(
+                model=model, 
+                dataloader=val_loader, 
+                enc=enc, 
+                num_samples=args.num_samples, 
+                max_gen_len=args.max_gen_len,
+                device=device
+            )
+            
+            # Run perplexity diagnostics
+            print("Evaluating perplexity under different goal configurations...")
+            ppl_results = evaluate_perplexity_ablation(model, val_loader, device)
+            
     # Merge perplexity metrics into results
     for cond in ["normal", "zero", "random", "shuffled", "noisy"]:
         results[cond]["val_loss_lm"] = ppl_results[cond]["loss"]
