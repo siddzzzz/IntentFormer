@@ -50,18 +50,21 @@ def generate_text(model, prompt_ids, max_len=128, device="cpu", active_layers=No
     response_tokens = []
     
     with torch.no_grad():
-        # Predict the goal from prompt
-        predicted_goal = model.forward_prompt_only(prompt_ids)
-        
-        for step in range(max_len):
-            if input_ids.size(1) >= model.seq_len:
-                break
-            # Run forward with current goal and specified active layers
-            logits, _ = model(input_ids, goal=predicted_goal, active_layers=active_layers)
-            next_token_logits = logits[:, -1, :]
-            next_token = sample_next_token(next_token_logits, temperature=0.7, top_k=50)
-            input_ids = torch.cat([input_ids, next_token], dim=1)
-            response_tokens.append(next_token.item())
+        with torch.cuda.amp.autocast(enabled=torch.cuda.is_available()):
+            # Predict the goal from prompt
+            predicted_goal = model.forward_prompt_only(prompt_ids)
+            
+            for step in range(max_len):
+                if input_ids.size(1) >= model.seq_len:
+                    break
+                # Run forward with current goal and specified active layers
+                logits, _ = model(input_ids, goal=predicted_goal, active_layers=active_layers)
+                next_token_logits = logits[:, -1, :].clone().detach()
+                del logits
+                next_token = sample_next_token(next_token_logits, temperature=0.7, top_k=50)
+                del next_token_logits
+                input_ids = torch.cat([input_ids, next_token], dim=1)
+                response_tokens.append(next_token.item())
             
     return response_tokens
 
@@ -139,6 +142,8 @@ def main():
                     total_loss += loss.item() * (labels != -100).sum().item()
                     total_tokens += (labels != -100).sum().item()
                     
+                    del logits, input_ids, labels
+                    
                 avg_loss = total_loss / total_tokens if total_tokens > 0 else 0.0
                 ppl = math.exp(min(avg_loss, 100))
                 
@@ -171,6 +176,9 @@ def main():
             "perplexity": ppl,
             "semantic_sim": np.mean(total_sim) if total_sim else 0.0
         }
+        
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
         
     print("\n" + "=" * 80)
     print(f"{'Configuration':<25} | {'Val Loss':<10} | {'Val PPL':<10} | {'Semantic Sim':<12}")
