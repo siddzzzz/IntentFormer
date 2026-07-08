@@ -383,7 +383,7 @@ class IntentFormer(nn.Module):
         predicted_goal = self.goal_predictor(h_prompt_pool)
         return predicted_goal
         
-    def forward(self, input_ids, attention_mask=None, goal=None, prompt_len=None):
+    def forward(self, input_ids, attention_mask=None, goal=None, prompt_len=None, active_layers=None):
         """
         Runs the full sequence using the given goal vector for response tokens.
         If goal is not provided, this runs in training mode:
@@ -401,7 +401,7 @@ class IntentFormer(nn.Module):
         if goal is None:
             # Pass 1: Baseline pass on full sequence (no goal nudge)
             # This allows extracting the natural completion target and prompt states
-            logits_causal, x_causal = self.forward_with_goal(input_ids, goal=None)
+            logits_causal, x_causal = self.forward_with_goal(input_ids, goal=None, active_layers=active_layers)
             
             # Randomly sample a prompt length during training to make predictor robust to variable lengths
             if self.training:
@@ -419,7 +419,7 @@ class IntentFormer(nn.Module):
             predicted_goal = self.goal_predictor(h_prompt_pool)
             
             # Pass 2: Goal-conditioned pass on full sequence using the predicted goal
-            logits, _ = self.forward_with_goal(input_ids, goal=predicted_goal)
+            logits, _ = self.forward_with_goal(input_ids, goal=predicted_goal, active_layers=active_layers)
             
             return logits, {
                 "predicted_goal": predicted_goal,
@@ -428,10 +428,10 @@ class IntentFormer(nn.Module):
             }
         else:
             # In inference mode, goal is pre-computed and provided
-            logits, _ = self.forward_with_goal(input_ids, goal)
+            logits, _ = self.forward_with_goal(input_ids, goal, active_layers=active_layers)
             return logits, None
             
-    def forward_with_goal(self, input_ids, goal):
+    def forward_with_goal(self, input_ids, goal, active_layers=None):
         """
         Forwards the input ids with a specific goal vector.
         Returns the output logits and the final layer hidden states (prior to lm_head).
@@ -444,11 +444,12 @@ class IntentFormer(nn.Module):
         x = self.drop(x)
         
         # Forward through layers with goal conditioning active
-        for block in self.blocks:
+        for i, block in enumerate(self.blocks):
+            g = goal if (active_layers is None or i in active_layers) else None
             if self.gradient_checkpointing and self.training:
-                x = torch.utils.checkpoint.checkpoint(block, x, goal, use_reentrant=False)
+                x = torch.utils.checkpoint.checkpoint(block, x, g, use_reentrant=False)
             else:
-                x = block(x, goal=goal)
+                x = block(x, goal=g)
             
         x = self.ln_f(x)
         logits = self.lm_head(x)
