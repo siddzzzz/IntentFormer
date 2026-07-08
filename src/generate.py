@@ -131,6 +131,8 @@ def main():
     parser.add_argument("--d_model", type=int, default=256)
     parser.add_argument("--n_heads", type=int, default=8)
     parser.add_argument("--n_layers", type=int, default=6)
+    parser.add_argument("--baseline_n_layers", type=int, default=None)
+    parser.add_argument("--intentformer_n_layers", type=int, default=None)
     args = parser.parse_args()
     
     set_seed(args.seed)
@@ -164,6 +166,9 @@ def main():
     
     prompt_tensor = torch.tensor([prompt_tokens], dtype=torch.long, device=device)
     
+    baseline_layers = args.baseline_n_layers if args.baseline_n_layers is not None else args.n_layers
+    intentformer_layers = args.intentformer_n_layers if args.intentformer_n_layers is not None else args.n_layers
+
     # Load and generate Baseline
     if args.baseline_ckpt and os.path.exists(args.baseline_ckpt):
         print(f"\nLoading Baseline model from {args.baseline_ckpt}...")
@@ -172,7 +177,7 @@ def main():
         # Infer vocab size from embedding weights
         vocab_size = state_dict["wte.weight"].shape[0]
         
-        baseline = BaselineTransformer(vocab_size=vocab_size, d_model=args.d_model, n_heads=args.n_heads, seq_len=256, n_layers=args.n_layers)
+        baseline = BaselineTransformer(vocab_size=vocab_size, d_model=args.d_model, n_heads=args.n_heads, seq_len=256, n_layers=baseline_layers)
         baseline.load_state_dict(state_dict)
         baseline = baseline.to(device)
         
@@ -198,7 +203,7 @@ def main():
         
         intentformer = IntentFormer(
             vocab_size=vocab_size, d_model=args.d_model, n_heads=args.n_heads, 
-            seq_len=256, prompt_len=128, decay_horizon=128, n_layers=args.n_layers
+            seq_len=256, prompt_len=128, decay_horizon=128, n_layers=intentformer_layers
         )
         intentformer.load_state_dict(state_dict)
         intentformer = intentformer.to(device)

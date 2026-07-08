@@ -172,6 +172,8 @@ def main():
     parser.add_argument("--d_model", type=int, default=256)
     parser.add_argument("--n_heads", type=int, default=8)
     parser.add_argument("--n_layers", type=int, default=6)
+    parser.add_argument("--baseline_n_layers", type=int, default=None)
+    parser.add_argument("--intentformer_n_layers", type=int, default=None)
     args = parser.parse_args()
     
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -229,6 +231,9 @@ def main():
                 if total_collected >= args.num_samples:
                     break
                     
+    baseline_layers = args.baseline_n_layers if args.baseline_n_layers is not None else args.n_layers
+    intentformer_layers = args.intentformer_n_layers if args.intentformer_n_layers is not None else args.n_layers
+
     summary = {}
     
     # ================== BASELINE EVALUATION ==================
@@ -237,7 +242,7 @@ def main():
         ckpt_b = torch.load(args.baseline_ckpt, map_location=device, weights_only=False)
         state_dict_b = clean_state_dict(ckpt_b["model_state_dict"])
         vocab_size_b = state_dict_b["wte.weight"].shape[0]
-        baseline = BaselineTransformer(vocab_size=vocab_size_b, d_model=args.d_model, n_heads=args.n_heads, seq_len=256, n_layers=args.n_layers).to(device)
+        baseline = BaselineTransformer(vocab_size=vocab_size_b, d_model=args.d_model, n_heads=args.n_heads, seq_len=256, n_layers=baseline_layers).to(device)
         baseline.load_state_dict(state_dict_b)
         
         summary["baseline"] = evaluate_model(baseline, val_loader, enc, args, "baseline", device, prompts_tensors, gts_tokens, sbert_model, scorer)
@@ -256,7 +261,7 @@ def main():
         vocab_size_i = state_dict_i["wte.weight"].shape[0]
         intentformer = IntentFormer(
             vocab_size=vocab_size_i, d_model=args.d_model, n_heads=args.n_heads, 
-            seq_len=256, prompt_len=128, decay_horizon=128, n_layers=args.n_layers
+            seq_len=256, prompt_len=128, decay_horizon=128, n_layers=intentformer_layers
         ).to(device)
         intentformer.load_state_dict(state_dict_i)
         
