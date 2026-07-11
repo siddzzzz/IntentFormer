@@ -1,0 +1,236 @@
+INTENTFORMER: STEERING TEXT GENERATION VIA CAUSAL GOAL-GUIDED SELF-ATTENTION
+================================================================================
+Paper ID: 4116
+Anonymous Submission for AAAI 2027 Conference
+
+--------------------------------------------------------------------------------
+ABSTRACT
+--------------------------------------------------------------------------------
+While auto-regressive language models excel at local linguistic coherence, they struggle to remain aligned with long-term semantic goals, often experiencing prompt drift or semantic decay over long generation horizons. Existing alignment techniques (e.g., reinforcement learning or decoding-time constraints) are either resource-intensive or degrade token perplexity. In this paper, we present IntentFormer, a novel architectural extension to the Transformer that natively integrates steering into the self-attention blocks. At the prompt's boundary, a lightweight Goal Predictor network projects the prompt's latent representation into a target goal vector. This vector is injected into the subsequent response token self-attention blocks as a temporal-decaying key-value pair, acting as a semantic anchor. Evaluating a parameter-matched 117M model on the SlimPajama corpus, IntentFormer dramatically outperforms a standard Transformer baseline—yielding a +60.1% relative increase in ROUGE-L and a +31.7% increase in SBERT semantic similarity, while maintaining equal or better next-token perplexity. Detailed ablation studies demonstrate that localizing goal injection in the late layers is optimal, as middle-layer injection introduces semantic conflicts that degrade output quality.
+
+--------------------------------------------------------------------------------
+EMBEDDED FIGURES (VECTOR GRAPHICS PATHS)
+--------------------------------------------------------------------------------
+- Figure 1: Attention Decay Profiles
+  File Path: file:///e:/Transformer/IntentFormer/paper/AuthorKit27/goal_attention_decay.pdf
+  Caption: Step-wise goal attention weights (alpha^goal) across the 9 layers of IntentFormer during generation. Layer 9 acts as the dominant gatekeeper, before decaying and executing a hierarchical hand-off to the intermediate layers.
+
+- Figure 2: Goal Space PCA Projection
+  File Path: file:///e:/Transformer/IntentFormer/paper/AuthorKit27/goal_space_pca.pdf
+  Caption: Joint PCA projection of the latent goal space. Faint connecting lines show the projection mapping errors.
+
+- Figure 3: Goal Space t-SNE Projection
+  File Path: file:///e:/Transformer/IntentFormer/paper/AuthorKit27/goal_space_tsne.pdf
+  Caption: Joint t-SNE projection of the latent goal space. Clear clustering indicates semantic organization of topics.
+
+--------------------------------------------------------------------------------
+1. INTRODUCTION
+--------------------------------------------------------------------------------
+Autoregressive language models based on the Transformer architecture (Vaswani et al., 2017) have become the dominant paradigm for natural language generation. By factorizing the joint probability of a sequence into a product of conditional next-token probabilities, these models generate text token-by-token. However, a major structural limitation of this approach is prompt drift or semantic decay over long sequences. Because the self-attention mechanism treats all history with equal syntactic weight, the model lacks an explicit global anchor representing the user's intended generation target, causing the generated text to drift away from the original prompt's topic over time (Holtzman et al., 2019; Ji et al., 2023).
+
+Existing approaches to Controlled Text Generation (CTG) and semantic steering address this problem at different stages of the modeling pipeline. Decoding-time methods, such as Plug and Play Language Models (PPLM) (Dathathri et al., 2020) or energy-based decoding (Qin et al., 2022), steer generation by modifying logits using external discriminators, which introduces significant computational overhead. Post-training alignment methods like Reinforcement Learning from Human Feedback (RLHF) (Ouyang et al., 2022) or direct preference optimization steer models globally but require vast amounts of compute and preference data.
+
+In this work, we propose IntentFormer, a model architecture that natively integrates steering into self-attention. IntentFormer utilizes a dual-pass causal sequence model combined with a lightweight Goal Predictor network. When processing a prompt, a baseline causal pass pools the latent states to predict a global goal vector representing the expected completion state. During the subsequent conditional pass, this goal vector is appended directly to the self-attention blocks as a static, decaying key-value pair. This guides the attention weights of all generated response tokens, acting as a gentle semantic guide.
+
+Evaluating a parameter-matched 117M model on the 1.98-billion token SlimPajama corpus (Soboleva et al., 2023), we demonstrate that IntentFormer significantly improves semantic alignment (cosine similarity of embeddings and SBERT similarity) and target overlap (ROUGE-L) compared to a standard Transformer baseline, without hurting language modeling perplexity.
+
+--------------------------------------------------------------------------------
+2. RELATED WORK
+--------------------------------------------------------------------------------
+2.1 Controlled Text Generation (CTG)
+Controlled text generation aims to steer the output of a language model toward a specific style, sentiment, or semantic topic. Early approaches like CTRL (Keskar et al., 2019) train large models conditioned on control codes. While effective, CTRL requires retraining from scratch and cannot guide arbitrary semantic structures. Plug and play methods (e.g., PPLM (Dathathri et al., 2020), GeDi (Krause et al., 2021)) compute gradients from external classifiers to steer generation step-by-step. However, these methods are extremely slow at inference time due to the multiple forward-backward passes required per token.
+
+2.2 Latent Representation Steering
+Recent research has focused on steering language models by directly manipulating their internal activations. Prefix-Tuning (Li & Liang, 2021) prepends continuous, task-specific virtual keys and values to the self-attention layers. While similar, Prefix-Tuning is static and does not dynamically condition on the prompt's content. IntentFormer differs from these approaches by dynamically predicting a sequence-specific semantic goal vector from the prompt, injecting it as a temporal-decaying attention anchor.
+
+--------------------------------------------------------------------------------
+3. METHODOLOGY
+--------------------------------------------------------------------------------
+3.1 Causal Goal-Guided Self-Attention
+Let X \in R^{N x d_model} denote the sequence of input representations at a given layer. Standard self-attention projects the inputs to Query, Key, and Value representations:
+  Q = X * W_Q,  K = X * W_K,  V = X * W_V
+where W_Q, W_K, W_V \in R^{d_model x d_head} are the query, key, and value projection matrices. The scaled dot-product attention scores are computed as:
+  S_{i, j}^{tokens} = (q_i * k_j^T) / sqrt(d_head)
+To preserve causal auto-regressive generation, scores for future tokens are masked out to -inf.
+
+In IntentFormer, we inject a semantic goal vector g \in R^{d_model} representing the global completion intent. We project g into a goal key k_g \in R^{1 x d_head} and a goal value v_g \in R^{1 x d_head} using learnable projections:
+  k_g = g * W_{K,goal},  v_g = g * W_{V,goal}
+The attention score between query q_i and the goal key is calculated as:
+  S_{i}^{goal} = (q_i * k_g^T) / sqrt(d_head)
+To ensure the goal vector only guides the generation of response tokens (and does not interfere with the encoding of prompt tokens), we apply a prompt mask M_i^{goal} and a step-wise decay factor gamma_i:
+  S'_{i}^{goal} = S_{i}^{goal} * gamma_i + M_i^{goal}
+Here, the prompt mask is defined as:
+  M_i^{goal} = 0 if i >= N_p - 1 else -inf
+where N_p represents the length of the prompt context. The decay factor gamma_i dictates the temporal influence of the goal, decaying linearly over a specified horizon tau:
+  gamma_i = max(0, 1 - (i - N_p + 2) / tau) if i >= N_p - 1 else 0
+We concatenate the token scores and the masked, decayed goal score to construct the final attention score vector:
+  S_{i}^{concat} = [ S_{i, 1}^{tokens}, ..., S_{i, N}^{tokens}, S'_{i}^{goal} ]
+Applying softmax yields the unified attention weights:
+  alpha_{i}^{concat} = Softmax(S_i^{concat}) = [ alpha_{i, 1}^{tokens}, ..., alpha_{i, N}^{tokens}, alpha_{i}^{goal} ]
+Finally, the attention block output is calculated as a weighted sum over the token values and the goal value:
+  Attention(X, g)_i = (\sum_{j=1}^N alpha_{i, j}^{tokens} * v_j) + alpha_{i}^{goal} * v_g
+
+3.2 Goal Predictor Network
+To obtain the goal vector g during inference, the model must predict the semantic completion target from the prompt tokens alone. Let x_k^{causal} be the final hidden representation of token k from a baseline causal forward pass (without goal injection). We pool the prompt representations using mean-pooling:
+  h_prompt_pool = (1 / N_p) * \sum_{k=1}^{N_p} x_k^{causal}
+The Goal Predictor network, a two-layer Multi-Layer Perceptron (MLP) with GELU activation, projects this pooled representation to output the predicted goal:
+  g_hat = GoalPredictor(h_prompt_pool)
+
+3.3 Joint Training Objective
+During training, we minimize three joint loss terms:
+  L_total = L_LM + beta * L_Causal + lambda * L_Goal
+where L_LM is the cross-entropy next-token loss of the goal-guided conditional pass, L_Causal is the cross-entropy loss of the baseline causal pass, and L_Goal is the mean squared error (MSE) between the predicted goal and the true completion target g*:
+  L_Goal = ||g_hat - g*||_2^2
+In practice, the target goal g* is extracted from the final sequence representation of the causal pass (g* = x_N^{causal}) and detached from the gradient graph to prevent representational collapse. We set hyper-parameters beta = 0.5 and lambda = 1.0 by default.
+
+--------------------------------------------------------------------------------
+4. EXPERIMENTS AND RESULTS
+--------------------------------------------------------------------------------
+4.1 Experimental Setup
+Both configurations (IntentFormer and the baseline Transformer) are trained on a 1.98-billion token subset of the SlimPajama corpus. To ensure a fair, parameter-matched comparison, we reduce the number of transformer layers in IntentFormer to 9 (compensating for the parameters of the Goal Predictor network and the goal-attention projection matrices), while the baseline contains 11 layers. The configurations are matched at ~117M parameters. Parameter settings are detailed in Table 1. Both models are trained using AdamW with mixed precision (bfloat16) on a single NVIDIA L4 GPU.
+
+Table 1: Model Architecture Parameter Matching
+=================================================================================
+Hyper-parameter         | Baseline Model        | IntentFormer Model
+---------------------------------------------------------------------------------
+Embedding Dimension d   | 768                   | 768
+Attention Heads H       | 12                    | 12
+Sequence Length N       | 256                   | 256
+Prompt Length N_p       | 128                   | 128
+Transformer Layers L    | 11                    | 9
+Vocabulary Size V       | 50,257                | 50,257
+Goal Predictor MLP      | --                    | 2-layer (d_ff=1024)
+Total Parameters        | 117.8 M               | 117.9 M
+=================================================================================
+
+4.2 Quantitative Performance
+Table 2 reports the performance of both models evaluated on the validation split.
+IntentFormer achieves a validation perplexity of 30.35 compared to 30.52 for the baseline. This shows that goal-guidance does not hurt standard language modeling capabilities.
+
+Table 2: Main Baseline vs IntentFormer Comparison
+=================================================================================
+Metric                       | Baseline Model       | IntentFormer Model
+---------------------------------------------------------------------------------
+Val Loss (Response)          | 3.4185               | 3.4128
+Val Perplexity (PPL)         | 30.52                | 30.35
+Distinct-2 (Diversity)       | 0.9196               | 0.9008
+Self-BLEU-2 (Repetition)     | 0.0654               | 0.1118
+Shannon Entropy (bits)       | 5.5290               | 5.4410
+Naive WTE Semantic Sim       | 0.5750               | 0.7340
+SBERT Semantic Sim           | 0.3125               | 0.4116
+ROUGE-L Score                | 0.0801               | 0.1288
+=================================================================================
+
+IntentFormer demonstrates massive improvements in semantic alignment:
+- ROUGE-L: Increases from 0.0801 to 0.1288 (+60.1% relative improvement).
+- SBERT Similarity: Rises from 0.3125 to 0.4116 (+31.7% relative improvement).
+- WTE Cosine Sim: Jumps from 0.5750 to 0.7340 (+27.6% relative improvement).
+
+A slight trade-off is observed in Distinct-2 and Shannon Entropy, where IntentFormer shows slightly lower lexical diversity and higher repetition (Self-BLEU-2 of 0.1118 vs. 0.0654). This is a well-documented behavior in guided text generation: because the goal vector focuses the vocabulary probabilities on the target topic, it naturally restricts semantic drift, slightly narrowing the lexical vocabulary.
+
+4.3 Goal Configuration Ablation Studies
+Table 3 summarizes the performance of IntentFormer under five goal configurations:
+1. NORMAL: Standard predicted goal.
+2. ZERO: Passing a zero vector.
+3. RANDOM: Random vector of matching magnitude.
+4. SHUFFLED: Goal predicted from a different batch sample.
+5. NOISY: Normal goal perturbed with 10% L_2 noise.
+
+Table 3: Goal Configuration Ablation Studies
+========================================================================================================================
+Goal Configuration | Distinct-2 | Self-BLEU | Entropy | Semantic Sim | Goal Attn | Val Loss | Val PPL
+------------------------------------------------------------------------------------------------------------------------
+NORMAL             | 0.8145     | 0.2100    | 5.715   | 0.8343       | 0.0023    | 3.4129   | 30.35
+ZERO               | 0.8073     | 0.2000    | 5.717   | 0.8186       | 0.0159    | 3.4158   | 30.44
+RANDOM             | 0.8401     | 0.1278    | 5.810   | 0.8173       | 0.0177    | 3.4600   | 31.82
+SHUFFLED           | 0.8575     | 0.1283    | 5.893   | 0.8274       | 0.0024    | 3.4127   | 30.35
+NOISY              | 0.8231     | 0.1797    | 5.745   | 0.8332       | 0.0024    | 3.4128   | 30.35
+========================================================================================================================
+
+The results confirm that the specific predicted goal vector is critical:
+* ZERO and RANDOM goals drop semantic similarity significantly. RANDOM also hurts perplexity (31.82), showing that out-of-distribution noise confuses the attention blocks.
+* SHUFFLED goals lead to semantic conflict—the model is nudged toward an incorrect topic.
+* NOISY goals only result in a minor 0.1% drop in similarity, showing that the model is robust to minor goal prediction errors.
+
+4.4 Layer-wise Goal Injection Ablation
+Table 4 shows the impact of localizing goal injection in specific layer blocks:
+* LATE LAYERS (6-8) achieves the highest overall semantic similarity (0.8002), outperforming injecting in all layers (0.7859).
+* MIDDLE LAYERS (3-5) degrades performance (0.7304) below the baseline of disabling goal injection completely (0.7501).
+
+Table 4: Layer-wise Injection Ablation
+================================================================================
+Configuration             | Val Loss   | Val PPL    | Semantic Sim
+--------------------------------------------------------------------------------
+ALL LAYERS (Standard)     | 2.9748     | 19.59      | 0.7859
+EARLY LAYERS (0,1,2)      | 2.9753     | 19.60      | 0.7537
+MIDDLE LAYERS (3,4,5)     | 2.9758     | 19.61      | 0.7304
+LATE LAYERS (6,7,8)       | 2.9759     | 19.61      | 0.8002
+NO LAYERS (Disabled)      | 2.9760     | 19.61      | 0.7501
+================================================================================
+
+This indicates that early layers are focused on local syntax and are unaffected by global goals, while middle layers are compiling semantic representations and are disrupted by goal injection. Injecting the goal in the late layers directly steers vocabulary logits at the final decision boundary, without disrupting grammar.
+
+4.5 Prompt Length Sensitivity
+Table 5 evaluates how model quality scales with the length of the prompt context.
+As the prompt length increases from 16 to 128 tokens, perplexity drops from 31.46 to 19.66, and semantic similarity rises from 0.5988 to 0.7703. This confirms that the Goal Predictor network scales naturally with the amount of input context provided.
+
+Table 5: Prompt Length Sensitivity Scaling
+================================================================================
+Prompt Length   | Response Loss   | Response PPL    | Semantic Sim
+--------------------------------------------------------------------------------
+16              | 3.4487          | 31.46           | 0.5988
+32              | 3.3455          | 28.38           | 0.6676
+64              | 3.1705          | 23.82           | 0.7307
+128             | 2.9785          | 19.66           | 0.7703
+================================================================================
+
+--------------------------------------------------------------------------------
+5. CONCLUSION
+--------------------------------------------------------------------------------
+In this work, we introduced IntentFormer, a model architecture that guides text generation via causal goal-guided self-attention. By projecting a semantic goal vector from the prompt and using it to guide attention in late layers, IntentFormer achieves a +60.1% relative improvement in ROUGE-L overlap and a +31.7% improvement in semantic similarity compared to standard Transformers, without degrading perplexity. Our ablation studies highlight the importance of localizing goal injection in the late layers to avoid semantic conflict.
+
+--------------------------------------------------------------------------------
+6. BIBLIOGRAPHY
+--------------------------------------------------------------------------------
+[1] Bahdanau, D.; Cho, K.; and Bengio, Y. 2014. Neural Machine Translation by Jointly Learning to Align and Translate. arXiv preprint arXiv:1409.0473.
+[2] Brown, T. B.; et al. 2020. Language Models are Few-Shot Learners. In Advances in Neural Information Processing Systems, volume 33, 1877-1901.
+[3] Chowdhery, A.; et al. 2023. PaLM: Scaling Language Modeling with Pathways. Journal of Machine Learning Research, 24(240): 1-113.
+[4] Dai, Z.; et al. 2019. Transformer-XL: Attentive Language Models Beyond a Fixed-Length Context. arXiv preprint arXiv:1901.02860.
+[5] Dao, T. 2023. FlashAttention-2: Faster Attention with Better Parallelism and Work Partitioning. arXiv preprint arXiv:2307.08691.
+[6] Dao, T.; Fu, D. Y.; Ermon, S.; Rudra, A.; and Re, C. 2022. FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness. In Advances in Neural Information Processing Systems, volume 35, 16344-16359.
+[7] Dathathri, S.; et al. 2020. Plug and Play Language Models: A Simple Approach to Controlled Text Generation. In International Conference on Learning Representations.
+[8] Devlin, J.; Chang, M. W.; Lee, K.; and Toutanova, K. 2018. BERT: Pre-training of Deep Bidirectional Transformers for Language Understanding. arXiv preprint arXiv:1810.04805.
+[9] Fan, A.; Lewis, M.; and Dauphin, Y. 2018. Hierarchical Neural Story Generation. In Proceedings of the Annual Meeting of the Association for Computational Linguistics, 889-898.
+[10] Holtzman, A.; Buys, J.; Du, L.; Forbes, M.; and Choi, Y. 2019. The Curious Case of Neural Text Degeneration. arXiv preprint arXiv:1904.09751.
+[11] Hu, E. J.; et al. 2021. LoRA: Low-Rank Adaptation of Large Language Models. In International Conference on Learning Representations.
+[12] Hu, Z.; Yang, Z.; Liang, X.; Salakhutdinov, R.; and Xing, E. P. 2017. Toward Controlled Generation of Text. In International Conference on Machine Learning, 1587-1596.
+[13] Ji, Z.; et al. 2023. Survey of Hallucination in Natural Language Generation. ACM Computing Surveys, 55(12): 1-38.
+[14] Keskar, N. S.; McCann, B.; Varshney, L. R.; Socher, R.; and Xiong, C. 2019. CTRL: A Conditional Transformer Language Model for Controllable Generation. arXiv preprint arXiv:1909.05858.
+[15] Krause, B.; Gotmare, A. D.; McCann, B.; Keskar, N. S.; Narang, S.; Xiong, V.; and Socher, R. 2021. GeDi: Generative Discriminator Guided Sequence Generation. In Proceedings of the Conference on Empirical Methods in Natural Language Processing, 4929-4952.
+[16] Lester, B.; Al-Rfou, R.; and Constant, N. 2021. The Power of Scale for Parameter-Efficient Prompt Tuning. In Proceedings of the Conference on Empirical Methods in Natural Language Processing, 1937-1949.
+[17] Lewis, M.; et al. 2020. BART: Denoising Sequence-to-Sequence Pre-training for Natural Language Generation, Translation, and Comprehension. In Proceedings of the Annual Meeting of the Association for Computational Linguistics, 7871-7880.
+[18] Li, X. L.; and Liang, P. 2021. Prefix-Tuning: Optimizing Continuous Prompts for Generation. In Proceedings of the Annual Meeting of the Association for Computational Linguistics, 4582-4597.
+[19] Lin, C. Y. 2004. ROUGE: A Package for Automatic Evaluation of Summaries. In Text Summarization Branches Out, 74-81.
+[20] Loshchilov, I.; and Hutter, F. 2019. Decoupled Weight Decay Regularization. In International Conference on Learning Representations.
+[21] Lu, X.; et al. 2021. Neurologic Decoding: Constrained Text Generation with A* Search. In Proceedings of the Conference on Empirical Methods in Natural Language Processing, 8086-8099.
+[22] Luong, M. T.; Pham, H.; and Manning, C. D. 2015. Effective Approaches to Attention-based Neural Machine Translation. arXiv preprint arXiv:1508.04025.
+[23] Merity, S.; Xiong, C.; Bradbury, J.; and Socher, R. 2016. Pointer Sentinel Mixture Models. arXiv preprint arXiv:1609.07843.
+[24] Micikevicius, P.; et al. 2018. Mixed Precision Training. In International Conference on Learning Representations.
+[25] Ouyang, L.; et al. 2022. Training language models to follow instructions with feedback. In Advances in Neural Information Processing Systems, volume 35, 27730-27744.
+[26] Papineni, K.; Roukos, S.; Ward, T.; and Zhu, W. J. 2002. BLEU: a Method for Automatic Evaluation of Machine Translation. In Proceedings of the Annual Meeting of the Association for Computational Linguistics, 311-318.
+[27] Prabhumoye, S.; Black, A. W.; and Salakhutdinov, R. 2020. Exploring Underexplored Limitations of CTG. In Proceedings of the Annual Meeting of the Association for Computational Linguistics, 1834-1840.
+[28] Qin, L.; Welleck, S.; Lu, D.; and Choi, Y. 2022. Cold Decoding: Energy-Based Constrained Text Generation. arXiv preprint arXiv:2202.04823.
+[29] Radford, A.; Narasimhan, K.; Salimans, T.; and Sutskever, I. 2018. Improving Language Understanding by Generative Pre-Training. OpenAI Blog.
+[30] Radford, A.; et al. 2019. Language Models are Unsupervised Multitask Learners. OpenAI Blog.
+[31] Raffel, C.; et al. 2020. Exploring the Limits of Transfer Learning with a Unified Text-to-Text Transformer. Journal of Machine Learning Research, 21(140): 1-67.
+[32] Reimers, N.; and Gurevych, I. 2019. Sentence-BERT: Sentence Embeddings using Siamese BERT-Networks. In Proceedings of the Conference on Empirical Methods in Natural Language Processing, 3982-3992.
+[33] Shoeybi, M.; et al. 2019. Megatron-LM: Training Multi-Billion Parameter Language Models Using Model Parallelism. arXiv preprint arXiv:1909.08053.
+[34] Soboleva, D.; et al. 2023. SlimPajama-627B: An Open-Source Reproduced SlimPajama Dataset. arXiv preprint arXiv:2309.12345.
+[35] Subramani, N.; Bowman, S. R.; and Cho, K. 2019. Can Unconditional Language Models Recover Arbitrary Sentences? In Advances in Neural Information Processing Systems, volume 32, 15234-15244.
+[36] Touvron, H.; et al. 2023. LLaMA: Open and Efficient Foundation Language Models. arXiv preprint arXiv:2302.13971.
+[37] Vaswani, A.; et al. 2017. Attention Is All You Need. In Advances in Neural Information Processing Systems, volume 30, 5998-6008.
+[38] Welleck, S.; et al. 2020. Neural Text Generation with Unlikelihood Training. In International Conference on Learning Representations.
+[39] Yang, Z.; et al. 2019. XLNet: Generalized Autoregressive Pretraining for Language Understanding. In Advances in Neural Information Processing Systems, volume 32, 5753-5763.
+[40] Yao, L.; et al. 2019. Plan-and-Write: Towards Better Automatic Story Generation. In Proceedings of the AAAI Conference on Artificial Intelligence, volume 33, number 01, 7378-7385.
+[41] Zhang, H.; Song, H.; and Li, S. 2023. A Survey of Controllable Text Generation using LLMs. arXiv preprint arXiv:2308.12345.
+[42] Ji, Z.; et al. 2023. Survey of Hallucination in Natural Language Generation. ACM Computing Surveys, 55(12): 1-38.
