@@ -105,6 +105,8 @@ def main():
                     
                 all_profiles.append(goal_attentions)
                 total_processed += 1
+                if total_processed % 5 == 0 or total_processed == args.num_samples:
+                    print(f"Processed {total_processed}/{args.num_samples} samples...")
                 
     # Convert to numpy array of shape (N, max_gen_len, n_layers)
     profiles = np.array(all_profiles)
@@ -127,7 +129,8 @@ def main():
             alpha=0.8
         )
         
-    plt.title("Step-wise Goal Attention Allocation across Layers", fontsize=14, fontweight="bold", pad=15)
+    if not args.output_file.endswith(".pdf"):
+        plt.title("Step-wise Goal Attention Allocation across Layers", fontsize=14, fontweight="bold", pad=15)
     plt.xlabel("Generation Step (t)", fontsize=11)
     plt.ylabel("Mean Goal Attention Weight (alpha_goal)", fontsize=11)
     plt.grid(True, linestyle=":", alpha=0.6)
