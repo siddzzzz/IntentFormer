@@ -165,11 +165,13 @@ def main():
     for c in range(args.n_clusters):
         legend_elements.append(Patch(facecolor=cmap(c), label=f"Semantic Topic Cluster {c+1}"))
         
-    plt.legend(handles=legend_elements, loc="best", fontsize=9, framealpha=0.9)
+    plt.legend(handles=legend_elements, loc="best", fontsize=14, framealpha=0.9)
     
-    plt.title(f"IntentFormer Goal Space Alignment ({args.method.upper()})", fontsize=14, fontweight="bold", pad=15)
-    plt.xlabel(f"{args.method.upper()} Dimension 1", fontsize=11)
-    plt.ylabel(f"{args.method.upper()} Dimension 2", fontsize=11)
+    plt.title(f"IntentFormer Goal Space Alignment ({args.method.upper()})", fontsize=20, fontweight="bold", pad=15)
+    plt.xlabel(f"{args.method.upper()} Dimension 1", fontsize=18)
+    plt.ylabel(f"{args.method.upper()} Dimension 2", fontsize=18)
+    plt.xticks(fontsize=15)
+    plt.yticks(fontsize=15)
     plt.grid(True, linestyle=":", alpha=0.6)
     
     plt.tight_layout()

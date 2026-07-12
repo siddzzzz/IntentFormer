@@ -127,11 +127,13 @@ def main():
             alpha=0.8
         )
         
-    plt.title("Step-wise Goal Attention Allocation across Layers", fontsize=14, fontweight="bold", pad=15)
-    plt.xlabel("Generation Step (t)", fontsize=11)
-    plt.ylabel("Mean Goal Attention Weight (alpha_goal)", fontsize=11)
+    plt.title("Step-wise Goal Attention Allocation across Layers", fontsize=20, fontweight="bold", pad=15)
+    plt.xlabel("Generation Step (t)", fontsize=18)
+    plt.ylabel("Mean Goal Attention Weight (alpha_goal)", fontsize=18)
+    plt.xticks(fontsize=15)
+    plt.yticks(fontsize=15)
     plt.grid(True, linestyle=":", alpha=0.6)
-    plt.legend(loc="upper right", ncol=2, fontsize=9)
+    plt.legend(loc="upper right", ncol=2, fontsize=14)
     
     plt.tight_layout()
     os.makedirs(os.path.dirname(args.output_file), exist_ok=True)
