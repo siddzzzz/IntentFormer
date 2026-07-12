@@ -81,21 +81,24 @@ def generate_baseline(model, prompt_ids, max_gen_len, temperature, top_k, repeti
 
 def generate_intentformer(model, prompt_ids, max_gen_len, temperature, top_k, repetition_penalty, device):
     model.eval()
-    orig_len = prompt_ids.size(1)
+    orig_prompt_tokens = list(prompt_ids[0].cpu().numpy())
     
     # 1. Forward prompt only to get the predicted goal
     with torch.no_grad():
         # Ensure prompt is within prompt_len bounds
         if prompt_ids.size(1) > model.prompt_len:
             prompt_ids = prompt_ids[:, :model.prompt_len]
-            orig_len = model.prompt_len
+            orig_prompt_tokens = list(prompt_ids[0].cpu().numpy())
+            predicted_goal = model.forward_prompt_only(prompt_ids)
         elif prompt_ids.size(1) < model.prompt_len:
-            # Pad with 0 up to prompt_len to make it exactly prompt_len
+            # Predict goal on unpadded prompt to avoid poisoning
+            predicted_goal = model.forward_prompt_only(prompt_ids)
+            # Left-pad with 50256 (end-of-text) up to prompt_len
             pad_len = model.prompt_len - prompt_ids.size(1)
-            padding = torch.zeros((1, pad_len), dtype=torch.long, device=device)
-            prompt_ids = torch.cat([prompt_ids, padding], dim=1)
-            
-        predicted_goal = model.forward_prompt_only(prompt_ids)
+            padding = torch.full((1, pad_len), 50256, dtype=torch.long, device=device)
+            prompt_ids = torch.cat([padding, prompt_ids], dim=1)
+        else:
+            predicted_goal = model.forward_prompt_only(prompt_ids)
         
     input_ids = prompt_ids.clone()
     response_tokens = []
@@ -112,9 +115,6 @@ def generate_intentformer(model, prompt_ids, max_gen_len, temperature, top_k, re
             input_ids = torch.cat([input_ids, next_token], dim=1)
             response_tokens.append(next_token.item())
             
-    # Extract only the original prompt tokens (before padding)
-    orig_prompt_tokens = list(input_ids[0, :orig_len].cpu().numpy())
-    
     return orig_prompt_tokens + response_tokens
 
 def main():
