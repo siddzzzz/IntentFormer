@@ -201,6 +201,26 @@ def get_or_prepare_data(data_dir="data", dataset_name="wikitext-103", seq_len=25
         if "test" in splits:
             datasets["test"] = SlimPajamaDataset(val_bin if os.path.exists(val_bin) else train_bin, seq_len=seq_len, prompt_len=prompt_len)
         return datasets, enc.n_vocab
+
+    elif dataset_name == "writingprompts":
+        from datasets import load_dataset
+        hf_split_mapping = {"train": "train", "val": "validation", "test": "test"}
+        for split in splits:
+            cached_path = os.path.join(cached_dir, f"{split}.pt")
+            if not os.path.exists(cached_path):
+                hf_split = hf_split_mapping[split]
+                dataset = load_dataset("euclaise/writingprompts", split=hf_split)
+                ids = []
+                for item in dataset:
+                    prompt_txt = item.get("prompt", "")
+                    story_txt = item.get("story", "")
+                    if prompt_txt and story_txt:
+                        ids.extend(enc.encode(f"{prompt_txt}\n{story_txt}\n"))
+                ids_tensor = torch.tensor(ids, dtype=torch.long)
+                torch.save(ids_tensor, cached_path)
+                tokenized_data[split] = ids_tensor
+            else:
+                tokenized_data[split] = torch.load(cached_path, weights_only=True)
         
     else:
         raise ValueError(f"Unknown dataset_name: {dataset_name}")
