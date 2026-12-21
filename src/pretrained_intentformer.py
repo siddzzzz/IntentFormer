@@ -301,10 +301,124 @@ class PretrainedIntentFormer(nn.Module):
         return list(prompt_ids[0].cpu().numpy()) + response_tokens
 
 
+def eval_long_horizon(model, val_loader, device, prompt_len=128, max_gen_len=384, num_samples=500, eval_output="diagnostics/results/gpt2_medium_long_horizon.json"):
+    """Compares unadapted pretrained GPT-2 vs PretrainedIntentFormer up to 384 tokens (>H=128)."""
+    import json
+    import tiktoken
+    import numpy as np
+    from rouge_score import rouge_scorer
+    from sentence_transformers import SentenceTransformer
+    from src.generate import apply_repetition_penalty, sample_next_token
+    from src.train import atomic_json_save
+    from diagnostics.icml_eval_suite import (
+        calculate_distinct_n,
+        calculate_self_bleu,
+        compute_entity_hallucination,
+        compute_ols_drift_slope,
+        paired_bootstrap,
+        _cosine_np,
+    )
+
+    model.eval()
+    enc = tiktoken.get_encoding("gpt2")
+    sbert = SentenceTransformer("all-MiniLM-L6-v2", device=str(device))
+    scorer = rouge_scorer.RougeScorer(["rougeL"], use_stemmer=True)
+
+    def embed(text):
+        return sbert.encode(text, convert_to_numpy=True, show_progress_bar=False)
+
+    prompts, gts = [], []
+    for batch in val_loader:
+        if len(prompts) >= num_samples:
+            break
+        ids = batch["input_ids"]
+        lbls = batch["labels"]
+        for b in range(ids.size(0)):
+            gt = list(lbls[b][lbls[b] != -100].cpu().numpy())
+            if len(gt) >= 32:
+                prompts.append(ids[b : b + 1, :prompt_len].cpu())
+                gts.append(gt)
+            if len(prompts) >= num_samples:
+                break
+
+    steps = [s for s in (32, 64, 96, 128, 192, 256, 320, 384) if s <= max_gen_len]
+
+    def _gen_base(p_dev):
+        inp = p_dev.clone()
+        resp = []
+        with torch.no_grad():
+            model._set_goal_context(None, None)
+            for _ in range(max_gen_len):
+                if inp.size(1) >= model.seq_len:
+                    break
+                out = model.backbone(input_ids=inp, use_cache=False)
+                nxt = apply_repetition_penalty(out.logits[:, -1, :], resp, 1.2)
+                tok = sample_next_token(nxt, temperature=0.7, top_k=50)
+                inp = torch.cat([inp, tok], dim=1)
+                resp.append(tok.item())
+        return resp
+
+    res = {}
+    for label in ("pretrained_baseline", "pretrained_intentformer"):
+        sberts, rouges, dist2s, sbleus, ents = [], [], [], [], []
+        step_sims = {s: [] for s in steps}
+        for idx, p in enumerate(prompts):
+            p_dev = p.to(device)
+            if label == "pretrained_baseline":
+                gen_toks = _gen_base(p_dev)
+            else:
+                gen_toks = model.generate_continuation(p_dev, max_gen_len=max_gen_len)[p.size(1):]
+
+            p_txt = enc.decode(p[0].numpy())
+            gt_txt = enc.decode(gts[idx])
+            g_txt = enc.decode(gen_toks)
+            emb_p = embed(p_txt)
+            emb_gt = embed(gt_txt)
+            sberts.append(_cosine_np(embed(g_txt), emb_gt))
+            rouges.append(scorer.score(gt_txt, g_txt)["rougeL"].fmeasure)
+            dist2s.append(calculate_distinct_n(gen_toks, 2))
+            sbleus.append(calculate_self_bleu(gen_toks, enc, 2))
+            ents.append(compute_entity_hallucination(p_txt, g_txt, len(gen_toks))["novel_entities_per_100tok"])
+            for s in steps:
+                step_sims[s].append(_cosine_np(embed(enc.decode(gen_toks[:s])), emb_p))
+            if (idx + 1) % 25 == 0 or (idx + 1) == len(prompts):
+                print(f"[{label}] {idx + 1}/{len(prompts)}", flush=True)
+
+        curve = [float(np.mean(step_sims[s])) for s in steps]
+        res[label] = {
+            "sbert": float(np.mean(sberts)),
+            "rouge_l": float(np.mean(rouges)),
+            "distinct_2": float(np.mean(dist2s)),
+            "self_bleu_2": float(np.mean(sbleus)),
+            "novel_entities_per_100tok": float(np.mean(ents)),
+            "prompt_coherence_by_step": {str(s): float(np.mean(step_sims[s])) for s in steps},
+            "ols_drift_slope": compute_ols_drift_slope(steps, curve),
+            "_sberts": sberts,
+            "_last_step": step_sims[steps[-1]] if steps else [],
+        }
+
+    out_summary = {
+        "model_name": model.config._name_or_path if hasattr(model.config, "_name_or_path") else "gpt2",
+        "num_samples": len(prompts),
+        "max_gen_len": max_gen_len,
+        "models": {
+            k: {mk: mv for mk, mv in v.items() if not mk.startswith("_")} for k, v in res.items()
+        },
+        "significance_sbert": paired_bootstrap(res["pretrained_baseline"]["_sberts"], res["pretrained_intentformer"]["_sberts"]),
+        "significance_last_step_coherence": paired_bootstrap(
+            res["pretrained_baseline"]["_last_step"], res["pretrained_intentformer"]["_last_step"]
+        ),
+    }
+    atomic_json_save(out_summary, eval_output)
+    print(f"Saved long-horizon pretrained evaluation to {eval_output}", flush=True)
+    return out_summary
+
+
 def main():
-    parser = argparse.ArgumentParser(description="Train/Finetune PretrainedIntentFormer (e.g., GPT2-Medium)")
+    parser = argparse.ArgumentParser(description="Train/Finetune/Eval PretrainedIntentFormer (e.g., GPT2-Medium)")
     parser.add_argument("--model_name", type=str, default="gpt2-medium")
     parser.add_argument("--dataset", type=str, default="slimpajama", choices=["wikitext-103", "slimpajama", "writingprompts"])
+    parser.add_argument("--data_dir", type=str, default="data")
     parser.add_argument("--seq_len", type=int, default=512)
     parser.add_argument("--prompt_len", type=int, default=128)
     parser.add_argument("--decay_horizon", type=int, default=128)
@@ -313,18 +427,41 @@ def main():
     parser.add_argument("--goal_predictor_type", type=str, default="mlp")
     parser.add_argument("--freeze_backbone", action="store_true")
     parser.add_argument("--batch_size", type=int, default=4)
+    parser.add_argument("--gradient_accumulation_steps", type=int, default=4)
     parser.add_argument("--max_steps", type=int, default=5000)
+    parser.add_argument("--warmup_steps", type=int, default=200)
+    parser.add_argument("--checkpoint_steps", type=int, default=500)
+    parser.add_argument("--keep_last_step_ckpts", type=int, default=2)
+    parser.add_argument("--auto_resume", action="store_true")
+    parser.add_argument("--dtype", type=str, default="bfloat16", choices=["bfloat16", "float16"])
     parser.add_argument("--lr", type=float, default=1e-4)
+    parser.add_argument("--min_lr", type=float, default=1e-5)
     parser.add_argument("--lambda_goal", type=float, default=1.0)
     parser.add_argument("--save_dir", type=str, default="checkpoints/pretrained_gpt2_medium_intent")
+    parser.add_argument("--eval_only", action="store_true")
+    parser.add_argument("--num_eval_samples", type=int, default=500)
+    parser.add_argument("--max_gen_len", type=int, default=384)
+    parser.add_argument("--eval_output", type=str, default="diagnostics/results/gpt2_medium_long_horizon.json")
     args = parser.parse_args()
 
+    import json
     from src.data import get_dataloaders
+    from src.train import atomic_torch_save, atomic_json_save, clean_old_step_checkpoints, get_cosine_lr
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if device.type == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        torch.set_float32_matmul_precision("high")
     os.makedirs(args.save_dir, exist_ok=True)
+
     dataloaders, _ = get_dataloaders(
-        dataset_name=args.dataset, batch_size=args.batch_size, seq_len=args.seq_len, prompt_len=args.prompt_len
+        data_dir=args.data_dir,
+        dataset_name=args.dataset,
+        batch_size=args.batch_size,
+        seq_len=args.seq_len,
+        prompt_len=args.prompt_len,
+        splits=["val"] if args.eval_only else ["train", "val"],
     )
 
     model = PretrainedIntentFormer.from_pretrained(
@@ -337,36 +474,134 @@ def main():
         freeze_backbone=args.freeze_backbone,
     ).to(device)
 
+    best_path = os.path.join(args.save_dir, "best.pt")
+    latest_path = os.path.join(args.save_dir, "latest.pt")
+    metrics_path = os.path.join(args.save_dir, "metrics.json")
+
+    if args.eval_only:
+        load_target = best_path if os.path.isfile(best_path) else latest_path
+        if os.path.isfile(load_target):
+            print(f"Loading pretrained adapter from {load_target}...")
+            ckpt = torch.load(load_target, map_location=device, weights_only=False)
+            model.load_state_dict(ckpt["model_state_dict"])
+        eval_long_horizon(
+            model,
+            dataloaders["val"],
+            device,
+            prompt_len=args.prompt_len,
+            max_gen_len=args.max_gen_len,
+            num_samples=args.num_eval_samples,
+            eval_output=args.eval_output,
+        )
+        return
+
     trainable = [p for p in model.parameters() if p.requires_grad]
     print(f"Loaded {args.model_name} | Trainable params: {sum(p.numel() for p in trainable):,}")
     optimizer = torch.optim.AdamW(trainable, lr=args.lr, weight_decay=0.05)
     criterion = nn.CrossEntropyLoss(ignore_index=-100)
+    amp_dtype = torch.bfloat16 if args.dtype == "bfloat16" else torch.float16
+    scaler = torch.amp.GradScaler(enabled=(device.type == "cuda" and args.dtype == "float16"))
 
     step = 0
+    best_val_loss = float("inf")
+    metrics_history = []
+    if args.auto_resume and os.path.isfile(latest_path):
+        ckpt = torch.load(latest_path, map_location=device, weights_only=False)
+        model.load_state_dict(ckpt["model_state_dict"])
+        if "optimizer_state_dict" in ckpt:
+            optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+        step = ckpt.get("global_step", 0)
+        best_val_loss = ckpt.get("best_val_loss", float("inf"))
+        if os.path.isfile(metrics_path):
+            with open(metrics_path, "r", encoding="utf-8") as f:
+                metrics_history = json.load(f)
+        print(f"Auto-resumed PretrainedIntentFormer from step {step}.")
+        if step >= args.max_steps:
+            print(f"Already reached max_steps={args.max_steps}. Skipping training cleanly.")
+            return
+
+    def _eval_and_save():
+        nonlocal best_val_loss
+        model.eval()
+        val_loss_sum, val_goal_sum, val_batches = 0.0, 0.0, 0
+        with torch.no_grad():
+            with torch.amp.autocast(device_type="cuda", dtype=amp_dtype, enabled=(device.type == "cuda")):
+                for vb in dataloaders["val"]:
+                    if val_batches >= 50:
+                        break
+                    vi = vb["input_ids"].to(device)
+                    vl = vb["labels"].to(device)
+                    v_logits, v_aux = model(vi)
+                    val_loss_sum += criterion(v_logits.view(-1, v_logits.size(-1)), vl.view(-1)).item()
+                    val_goal_sum += v_aux["goal_loss"].item()
+                    val_batches += 1
+        avg_vloss = val_loss_sum / max(1, val_batches)
+        avg_vg = val_goal_sum / max(1, val_batches)
+        ppl = math.exp(min(avg_vloss, 100))
+        print(f"[Step {step}] Val LM: {avg_vloss:.4f} (PPL {ppl:.2f}) | GoalLoss: {avg_vg:.4f}", flush=True)
+
+        state = {
+            "global_step": step,
+            "best_val_loss": best_val_loss,
+            "config": vars(args),
+            "model_state_dict": model.state_dict(),
+            "optimizer_state_dict": optimizer.state_dict(),
+        }
+        atomic_torch_save(state, os.path.join(args.save_dir, f"checkpoint_step_{step}.pt"))
+        atomic_torch_save(state, latest_path)
+        if avg_vloss < best_val_loss:
+            best_val_loss = avg_vloss
+            state["best_val_loss"] = best_val_loss
+            atomic_torch_save(state, best_path)
+            print(f"Saved new best PretrainedIntentFormer (val_loss={best_val_loss:.4f})", flush=True)
+        clean_old_step_checkpoints(args.save_dir, keep_last=args.keep_last_step_ckpts)
+        metrics_history.append({"global_step": step, "val_loss_lm": avg_vloss, "val_ppl": ppl, "val_loss_goal": avg_vg})
+        atomic_json_save(metrics_history, metrics_path)
+        model.train()
+
+    accum = max(1, args.gradient_accumulation_steps)
+    micro_step = 0
+    last_saved = step
     model.train()
+    optimizer.zero_grad()
+
     while step < args.max_steps:
         for batch in dataloaders["train"]:
             if step >= args.max_steps:
                 break
-            input_ids = batch["input_ids"].to(device)
-            labels = batch["labels"].to(device)
-            logits, aux = model(input_ids)
-            loss_lm = criterion(logits.view(-1, logits.size(-1)), labels.view(-1))
-            if args.freeze_backbone:
-                loss = loss_lm + args.lambda_goal * aux["goal_loss"]
-            else:
-                loss_causal = criterion(aux["logits_causal"].view(-1, logits.size(-1)), labels.view(-1))
-                loss = loss_lm + 0.5 * loss_causal + args.lambda_goal * aux["goal_loss"]
-            optimizer.zero_grad()
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(trainable, 1.0)
-            optimizer.step()
-            step += 1
-            if step % 100 == 0:
-                print(f"Step {step}/{args.max_steps} | Loss: {loss.item():.4f} | GoalLoss: {aux['goal_loss'].item():.4f}")
+            input_ids = batch["input_ids"].to(device, non_blocking=True)
+            labels = batch["labels"].to(device, non_blocking=True)
+            with torch.amp.autocast(device_type="cuda", dtype=amp_dtype, enabled=(device.type == "cuda")):
+                logits, aux = model(input_ids)
+                loss_lm = criterion(logits.view(-1, logits.size(-1)), labels.view(-1))
+                if args.freeze_backbone:
+                    loss = (loss_lm + args.lambda_goal * aux["goal_loss"]) / accum
+                else:
+                    loss_causal = criterion(aux["logits_causal"].view(-1, logits.size(-1)), labels.view(-1))
+                    loss = (loss_lm + 0.5 * loss_causal + args.lambda_goal * aux["goal_loss"]) / accum
+            scaler.scale(loss).backward()
+            micro_step += 1
 
-    torch.save({"model_state_dict": model.state_dict(), "config": vars(args)}, os.path.join(args.save_dir, "best.pt"))
-    print(f"Saved adapter checkpoint to {args.save_dir}/best.pt")
+            if micro_step % accum == 0:
+                lr_now = get_cosine_lr(step, args.max_steps, args.lr, args.min_lr, args.warmup_steps)
+                for pg in optimizer.param_groups:
+                    pg["lr"] = lr_now
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(trainable, 1.0)
+                scaler.step(optimizer)
+                scaler.update()
+                optimizer.zero_grad()
+                step += 1
+
+                if step % 100 == 0:
+                    print(f"Step {step}/{args.max_steps} | LM: {loss_lm.item():.4f} | Goal: {aux['goal_loss'].item():.4f}", flush=True)
+                if args.checkpoint_steps > 0 and step % args.checkpoint_steps == 0:
+                    _eval_and_save()
+                    last_saved = step
+
+    if last_saved != step:
+        _eval_and_save()
+    print(f"PretrainedIntentFormer training complete at step {step}. Saved to {args.save_dir}")
 
 
 if __name__ == "__main__":

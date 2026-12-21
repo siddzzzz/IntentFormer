@@ -42,18 +42,9 @@ class CausalSelfAttention(nn.Module):
         k = self.k_proj(x).view(B, N, self.n_heads, self.d_head).transpose(1, 2)
         v = self.v_proj(x).view(B, N, self.n_heads, self.d_head).transpose(1, 2)
 
-        # Compute attention scores
-        scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(self.d_head)
-
-        # Apply causal mask
-        scores = scores.masked_fill(self.bias[:, :, :N, :N] == 0, float("-inf"))
-
-        # Softmax and attention weights
-        weights = F.softmax(scores, dim=-1)
-        weights = self.attn_dropout(weights)
-
-        # Compute output
-        out = torch.matmul(weights, v)
+        # Fused Flash/SDPA causal self-attention (saves VRAM & boosts T4/L4/A100 throughput)
+        dropout_p = self.attn_dropout.p if self.training else 0.0
+        out = F.scaled_dot_product_attention(q, k, v, dropout_p=dropout_p, is_causal=True)
         out = out.transpose(1, 2).contiguous().view(B, N, d)
 
         # Projection and residual dropout
@@ -213,11 +204,11 @@ class IntentGuidedSelfAttention(nn.Module):
         k = self.k_proj(x).view(B, N, self.n_heads, self.d_head).transpose(1, 2)
         v = self.v_proj(x).view(B, N, self.n_heads, self.d_head).transpose(1, 2)
 
-        # Compute token attention scores
-        s_tokens = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(self.d_head)
-        s_tokens = s_tokens.masked_fill(self.bias[:, :, :N, :N] == 0, float("-inf"))
-
         if goal is not None:
+            # Compute token attention scores only when augmenting with the goal slot
+            s_tokens = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(self.d_head)
+            s_tokens = s_tokens.masked_fill(self.bias[:, :, :N, :N] == 0, float("-inf"))
+
             k_g = self.k_goal_proj(goal).view(B, self.n_heads, 1, self.d_head)
             v_g = self.v_goal_proj(goal).view(B, self.n_heads, 1, self.d_head)
 
@@ -272,9 +263,9 @@ class IntentGuidedSelfAttention(nn.Module):
 
             out = torch.matmul(alpha_tokens, v) + alpha_goal * v_g
         else:
-            weights = F.softmax(s_tokens, dim=-1)
-            weights = self.attn_dropout(weights)
-            out = torch.matmul(weights, v)
+            # Fast fused SDPA path when goal slot is disabled (Pass 1 & prompt encoding)
+            dropout_p = self.attn_dropout.p if self.training else 0.0
+            out = F.scaled_dot_product_attention(q, k, v, dropout_p=dropout_p, is_causal=True)
             self.last_alpha_goal = None
 
         out = out.transpose(1, 2).contiguous().view(B, N, d)
@@ -706,22 +697,29 @@ class IntentFormer(BaseGPTBackbone):
             return self.goal_predictor(h_prompt_pool)
         return self.goal_predictor(h_prompt_pool, mode=mode)
 
+    @staticmethod
+    def _masked_mean(x_causal, mask_1d):
+        """Static-shape masked mean over sequence dimension (dim=1) to avoid Dynamo slice recompiles."""
+        w = mask_1d.view(1, -1, 1).to(x_causal.dtype)
+        return (x_causal * w).sum(dim=1) / w.sum(dim=1).clamp_min(1.0)
+
     def _extract_target(self, x_causal, p_len):
         N = x_causal.size(1)
         if self.goal_target == "last_token":
             return x_causal[:, -1, :].detach()
-        elif self.goal_target == "mean_completion":
+        elif self.goal_target in ("mean_completion", "multi_anchor"):
             if p_len < N:
-                return x_causal[:, p_len:, :].mean(dim=1).detach()
-            return x_causal[:, -1, :].detach()
-        elif self.goal_target == "multi_anchor":
-            if p_len < N:
-                return x_causal[:, p_len:, :].mean(dim=1).detach()
+                pos = torch.arange(N, device=x_causal.device)
+                comp_mask = pos >= p_len
+                return self._masked_mean(x_causal, comp_mask).detach()
             return x_causal[:, -1, :].detach()
         raise ValueError(f"Unsupported goal_target: {self.goal_target}")
 
     def _compute_predictor_and_loss(self, x_causal, p_len, goal_mode="sample", kl_weight=0.1):
-        h_prompt_pool = x_causal[:, :p_len, :].mean(dim=1)
+        N = x_causal.size(1)
+        pos = torch.arange(N, device=x_causal.device)
+        prompt_mask = pos < p_len
+        h_prompt_pool = self._masked_mean(x_causal, prompt_mask)
         target_goal = self._extract_target(x_causal, p_len)
 
         def _run_one(hp, tgt):
@@ -733,16 +731,15 @@ class IntentFormer(BaseGPTBackbone):
 
         predicted_goal, loss_info = _run_one(h_prompt_pool, target_goal)
 
-        if self.goal_target == "multi_anchor" and x_causal.size(1) >= 48:
-            N = x_causal.size(1)
+        if self.goal_target == "multi_anchor" and N >= 48:
             anchor_losses = [loss_info["loss"]]
             anchor_mses = [loss_info["mse"]]
             for _ in range(max(1, self.num_anchors - 1)):
                 a = random.randint(16, max(16, N - 32))
                 max_h = max(16, N - a)
                 h = random.randint(16, max_h) if max_h > 16 else max_h
-                hp_a = x_causal[:, :a, :].mean(dim=1)
-                tgt_a = x_causal[:, a : a + h, :].mean(dim=1).detach()
+                hp_a = self._masked_mean(x_causal, pos < a)
+                tgt_a = self._masked_mean(x_causal, (pos >= a) & (pos < (a + h))).detach()
                 _, info_a = _run_one(hp_a, tgt_a)
                 anchor_losses.append(info_a["loss"])
                 anchor_mses.append(info_a["mse"])

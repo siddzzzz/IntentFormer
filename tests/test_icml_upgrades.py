@@ -316,6 +316,124 @@ class TestICMLUpgrades(unittest.TestCase):
         missing = cited_keys - bib_keys
         self.assertEqual(missing, set(), f"Missing BibTeX keys: {missing}")
 
+    def test_static_masked_pooling_matches_slice_pooling(self):
+        x = torch.randn(3, 64, 32)
+        pos = torch.arange(64)
+        for p_len in (8, 24, 48):
+            m_prompt = IntentFormer._masked_mean(x, pos < p_len)
+            s_prompt = x[:, :p_len, :].mean(dim=1)
+            self.assertLess(float((m_prompt - s_prompt).abs().max().item()), 1e-6)
+
+            m_comp = IntentFormer._masked_mean(x, pos >= p_len)
+            s_comp = x[:, p_len:, :].mean(dim=1)
+            self.assertLess(float((m_comp - s_comp).abs().max().item()), 1e-6)
+
+    def test_atomic_checkpointing_and_rolling_cleanup(self):
+        import json
+        import tempfile
+        from src.train import atomic_torch_save, atomic_json_save, clean_old_step_checkpoints
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for step in (500, 1000, 1500, 2000):
+                p = os.path.join(tmpdir, f"checkpoint_step_{step}.pt")
+                atomic_torch_save({"global_step": step}, p)
+                self.assertTrue(os.path.isfile(p))
+                self.assertFalse(os.path.exists(f"{p}.tmp"))
+            clean_old_step_checkpoints(tmpdir, keep_last=2)
+            remaining = sorted(fn for fn in os.listdir(tmpdir) if fn.startswith("checkpoint_step_"))
+            self.assertEqual(remaining, ["checkpoint_step_1500.pt", "checkpoint_step_2000.pt"])
+
+            jpath = os.path.join(tmpdir, "metrics.json")
+            atomic_json_save([{"global_step": 2000, "val_ppl": 30.1}], jpath)
+            self.assertFalse(os.path.exists(f"{jpath}.tmp"))
+            loaded = json.load(open(jpath, "r", encoding="utf-8"))
+            self.assertEqual(loaded[0]["global_step"], 2000)
+
+    def test_matrix_summary_and_prefix_trainer_imports(self):
+        import json
+        import tempfile
+        from scripts.icml_train_matrix import build_training_jobs
+        from scripts.summarize_icml_results import build_latex_summary
+        import scripts.train_prefix_memory  # noqa: F401
+
+        for prof, exp_bs, exp_ga, exp_dt in (("t4", "16", "16", "float16"), ("l4", "64", "4", "bfloat16"), ("a100", "128", "2", "bfloat16")):
+            jobs = build_training_jobs(profile=prof, checkpoint_dir="/tmp/ck", results_dir="/tmp/rs", data_dir="/tmp/data")
+            for expected in ("T1_baseline_11l", "T1b_depth_baseline_9l", "T2_intent_loggate_9l", "T2b_intent_late_11l",
+                             "T4_pooled_prompt_9l", "T3f_control_meancomp_linear", "T3a_mdn_multianchor", "T3e_prefix_and_memory",
+                             "T5_gpt2_medium_512", "T5_eval_gpt2_medium_384", "E1_eval_slimpajama_500", "E5_summarize_tables"):
+                self.assertIn(expected, jobs)
+                cmd_str = " ".join(jobs[expected]["cmd"])
+                if expected.startswith("T") and "eval" not in expected:
+                    self.assertIn("--auto_resume", cmd_str)
+            t2_cmd = jobs["T2_intent_loggate_9l"]["cmd"]
+            self.assertEqual(t2_cmd[t2_cmd.index("--batch_size") + 1], exp_bs)
+            self.assertEqual(t2_cmd[t2_cmd.index("--gradient_accumulation_steps") + 1], exp_ga)
+            self.assertEqual(t2_cmd[t2_cmd.index("--dtype") + 1], exp_dt)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sample = {
+                "num_samples": 500,
+                "models": {
+                    "baseline_11l": {"val_ppl": 30.5, "sbert": 0.38, "rouge_l": 0.13, "naive_wte": 0.58,
+                                     "distinct_2": 0.89, "self_bleu_2": 0.17, "novel_entities_per_100tok": 1.2,
+                                     "ols_drift_slope": -0.0001, "prompt_coherence_by_step": {"32": 0.42, "128": 0.47}},
+                    "intentformer": {"val_ppl": 30.3, "sbert": 0.41, "rouge_l": 0.14, "naive_wte": 0.72,
+                                     "distinct_2": 0.90, "self_bleu_2": 0.16, "novel_entities_per_100tok": 1.1,
+                                     "ols_drift_slope": 0.0002, "prompt_coherence_by_step": {"32": 0.45, "128": 0.51}},
+                },
+                "strongest_baseline_name": "baseline_11l",
+                "significance_vs_baseline": {"diff": 0.03, "p_value": 0.001, "ci_95": [0.01, 0.05]},
+                "significance_vs_strongest_baseline": {"diff": 0.03, "p_value": 0.001, "ci_95": [0.01, 0.05]},
+                "bottom_25pct_drift_subset": {"count": 125, "baseline_mean": 0.30, "intent_mean": 0.38, "gain": 0.08, "win_rate": 0.72},
+                "interventions": {},
+            }
+            with open(os.path.join(tmpdir, "icml_eval_slimpajama_500.json"), "w", encoding="utf-8") as f:
+                json.dump(sample, f)
+            out = build_latex_summary(tmpdir)
+            self.assertIn("SlimPajama (N=500)", out)
+            self.assertIn("baseline\\_11l", out)
+
+    def test_sdpa_matches_explicit_causal_attention(self):
+        d_model, n_heads, seq_len = 64, 4, 32
+        attn = CausalSelfAttention(d_model=d_model, n_heads=n_heads, seq_len=seq_len, dropout=0.0)
+        attn.eval()
+        x = torch.randn(2, seq_len, d_model)
+        with torch.no_grad():
+            out_sdpa = attn(x)
+            q = attn.q_proj(x).view(2, seq_len, n_heads, d_model // n_heads).transpose(1, 2)
+            k = attn.k_proj(x).view(2, seq_len, n_heads, d_model // n_heads).transpose(1, 2)
+            v = attn.v_proj(x).view(2, seq_len, n_heads, d_model // n_heads).transpose(1, 2)
+            scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(d_model // n_heads)
+            scores = scores.masked_fill(attn.bias[:, :, :seq_len, :seq_len] == 0, float("-inf"))
+            out_ref = torch.matmul(torch.softmax(scores, dim=-1), v).transpose(1, 2).contiguous().view(2, seq_len, d_model)
+            out_ref = attn.out_proj(out_ref)
+        self.assertLess(float((out_sdpa - out_ref).abs().max().item()), 1e-5)
+
+    def test_colab_notebook_and_zip_bundle_valid(self):
+        import json
+        import zipfile
+
+        nb_path = "notebooks/IntentFormer_ICML_Colab.ipynb"
+        self.assertTrue(os.path.isfile(nb_path))
+        with open(nb_path, "r", encoding="utf-8") as f:
+            nb = json.load(f)
+        self.assertEqual(nb.get("nbformat"), 4)
+        code_cells = [c for c in nb["cells"] if c["cell_type"] == "code"]
+        self.assertGreaterEqual(len(code_cells), 9)
+        for c in code_cells:
+            self.assertGreater(len("".join(c["source"]).strip()), 0)
+
+        zip_path = "colab_bundle/IntentFormer_ICML_Code.zip"
+        self.assertTrue(os.path.isfile(zip_path))
+        self.assertLess(os.path.getsize(zip_path), 5 * 1024 * 1024)
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            self.assertIsNone(zf.testzip())
+            names = set(zf.namelist())
+            for req in ("src/model.py", "src/train.py", "src/baselines.py", "src/pretrained_intentformer.py",
+                        "diagnostics/icml_eval_suite.py", "scripts/icml_train_matrix.py", "scripts/train_prefix_memory.py",
+                        "scripts/summarize_icml_results.py", "tests/test_icml_upgrades.py"):
+                self.assertIn(req, names)
+
 
 if __name__ == "__main__":
     unittest.main()

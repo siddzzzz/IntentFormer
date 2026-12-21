@@ -21,13 +21,57 @@ def set_seed(seed=42):
         torch.cuda.manual_seed_all(seed)
 
 
+def atomic_torch_save(obj, path):
+    """Writes checkpoint to a temp file and atomically replaces target to prevent Drive corruption."""
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp_path = f"{path}.tmp"
+    torch.save(obj, tmp_path)
+    os.replace(tmp_path, path)
+
+
+def atomic_json_save(obj, path):
+    """Atomically writes JSON metrics history so disconnects never leave truncated JSON."""
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp_path = f"{path}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(obj, f, indent=4)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp_path, path)
+
+
+def clean_old_step_checkpoints(run_dir, keep_last=2):
+    """Retains only the most recent ``keep_last`` checkpoint_step_*.pt files."""
+    if keep_last is None or keep_last < 0:
+        return
+    pattern = os.path.join(run_dir, "checkpoint_step_*.pt")
+    entries = []
+    for ckpt in glob.glob(pattern):
+        name = os.path.basename(ckpt)
+        m_step = name.replace("checkpoint_step_", "").replace(".pt", "")
+        try:
+            entries.append((int(m_step), ckpt))
+        except ValueError:
+            continue
+    entries.sort(key=lambda x: x[0])
+    for _, old_path in entries[:-keep_last] if keep_last > 0 else entries:
+        try:
+            os.remove(old_path)
+            print(f"Removed old step checkpoint: {old_path}")
+        except OSError as exc:
+            print(f"Warning: could not remove {old_path}: {exc}")
+
+
 def estimate_step_flops(model, batch_size, seq_len, two_pass=False):
     """Analytical forward+backward FLOPs estimate (PaLM/Kaplan 6*N*T convention)."""
     raw_model = model.module if isinstance(model, nn.DataParallel) else model
     vocab_params = raw_model.wte.weight.numel() + raw_model.wpe.weight.numel()
     non_emb_params = sum(p.numel() for p in raw_model.parameters()) - vocab_params
     tokens = batch_size * seq_len
-    # Forward ~ 2 * P * T, backward ~ 4 * P * T => 6 * P * T for single-pass
     single_pass = 6.0 * non_emb_params * tokens
     return single_pass * (2.0 if two_pass else 1.0)
 
@@ -106,8 +150,7 @@ def evaluate(model, dataloader, device, model_type, prompt_len, model_dtype="flo
 def clean_old_checkpoints(run_dir, current_epoch):
     """Keep only the last 2 epoch checkpoints, deleting older ones."""
     pattern = os.path.join(run_dir, "epoch_*.pt")
-    checkpoints = glob.glob(pattern)
-    for ckpt in checkpoints:
+    for ckpt in glob.glob(pattern):
         try:
             filename = os.path.basename(ckpt)
             parts = filename.split("_")
@@ -117,6 +160,26 @@ def clean_old_checkpoints(run_dir, current_epoch):
                 print(f"Deleted old checkpoint: {ckpt}")
         except ValueError:
             pass
+
+
+def build_checkpoint_state(epoch, global_step, args, model, optimizer, scaler, best_val_loss):
+    raw_model = model.module if isinstance(model, nn.DataParallel) else model
+    # Strip torch.compile wrapper prefix cleanly
+    if hasattr(raw_model, "_orig_mod"):
+        raw_model = raw_model._orig_mod
+    state = {
+        "epoch": epoch,
+        "global_step": global_step,
+        "config": vars(args),
+        "model_state_dict": raw_model.state_dict(),
+        "optimizer_state_dict": optimizer.state_dict(),
+        "scaler_state_dict": scaler.state_dict(),
+        "best_val_loss": best_val_loss,
+        "rng_state": torch.get_rng_state(),
+    }
+    if torch.cuda.is_available():
+        state["cuda_rng_state"] = torch.cuda.get_rng_state_all()
+    return state
 
 
 def main():
@@ -154,10 +217,17 @@ def main():
     parser.add_argument("--goal_layers", type=str, default="all", choices=["all", "late"])
     parser.add_argument("--lambda_goal", type=float, default=1.0)
     parser.add_argument("--kl_beta", type=float, default=0.1)
+    parser.add_argument("--data_dir", type=str, default="data")
     parser.add_argument("--checkpoint_dir", type=str, default="checkpoints")
     parser.add_argument("--run_name", type=str, default=None)
-    parser.add_argument("--dataset", type=str, default="wikitext-103", choices=["wikitext-2", "wikitext-103", "slimpajama"])
+    parser.add_argument(
+        "--dataset",
+        type=str,
+        default="wikitext-103",
+        choices=["wikitext-2", "wikitext-103", "slimpajama", "writingprompts"],
+    )
     parser.add_argument("--resume", type=str, default=None)
+    parser.add_argument("--auto_resume", action="store_true", help="Auto-resume from run_dir/latest.pt if present")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--no_amp", action="store_true")
 
@@ -167,9 +237,10 @@ def main():
     parser.add_argument("--n_layers", type=int, default=6)
     parser.add_argument("--grad_checkpointing", action="store_true")
     parser.add_argument("--gradient_accumulation_steps", type=int, default=1)
-    parser.add_argument("--checkpoint_steps", type=int, default=7500)
+    parser.add_argument("--checkpoint_steps", type=int, default=500)
+    parser.add_argument("--keep_last_step_ckpts", type=int, default=2)
     parser.add_argument("--compile", action="store_true")
-    parser.add_argument("--dtype", type=str, default="float16", choices=["float16", "bfloat16"])
+    parser.add_argument("--dtype", type=str, default="bfloat16", choices=["float16", "bfloat16"])
 
     args = parser.parse_args()
     args.amp = not args.no_amp
@@ -182,7 +253,16 @@ def main():
     os.makedirs(run_dir, exist_ok=True)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"Using device: {device}")
+    if device.type == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        torch.set_float32_matmul_precision("high")
+    print(f"Using device: {device} | run_dir: {run_dir}")
+
+    # Auto-resume support for Google Colab reconnects
+    latest_candidate = os.path.join(run_dir, "latest.pt")
+    if args.auto_resume and not args.resume and os.path.isfile(latest_candidate):
+        args.resume = latest_candidate
 
     start_epoch = 1
     global_step = 0
@@ -192,7 +272,7 @@ def main():
     metrics_path = os.path.join(run_dir, "metrics.json")
     if args.resume and os.path.exists(metrics_path):
         try:
-            with open(metrics_path, "r") as f:
+            with open(metrics_path, "r", encoding="utf-8") as f:
                 metrics_history = json.load(f)
             print(f"Loaded existing metrics history from {metrics_path}")
         except Exception as e:
@@ -209,11 +289,18 @@ def main():
             global_step = checkpoint.get("global_step", 0)
             best_val_loss = checkpoint.get("best_val_loss", float("inf"))
             print(f"Loaded checkpoint successfully. Resuming at epoch {start_epoch}, step {global_step}")
+            if args.max_steps > 0 and global_step >= args.max_steps:
+                print(
+                    f"Checkpoint already reached max_steps={args.max_steps} (global_step={global_step}). "
+                    "Skipping cleanly."
+                )
+                return
         else:
             print(f"No checkpoint found at {args.resume}. Starting from scratch.")
 
     print("Preparing dataloaders...")
     dataloaders, vocab_size = get_dataloaders(
+        data_dir=args.data_dir,
         dataset_name=args.dataset,
         batch_size=args.batch_size,
         seq_len=args.seq_len,
@@ -329,7 +416,59 @@ def main():
         args.epochs * max(1, len(dataloaders["train"]) // accum_steps)
     )
 
+    def _run_periodic_save(epoch, step_times_ms):
+        nonlocal best_val_loss
+        print(f"\n--- Step {global_step}: Periodic validation & atomic Drive checkpoint ---", flush=True)
+        model.eval()
+        val_metrics = evaluate(
+            model, dataloaders["val"], device, args.model_type, args.prompt_len, args.dtype, args.kl_beta
+        )
+        val_loss_lm = val_metrics["loss_lm"]
+        val_ppl = val_metrics["perplexity"]
+        avg_ms_step = float(np.mean(step_times_ms[-100:])) if step_times_ms else 0.0
+
+        log_str = (
+            f"Step {global_step} Validation | LM Loss: {val_loss_lm:.4f} | "
+            f"PPL: {val_ppl:.2f} | ms/step: {avg_ms_step:.1f}"
+        )
+        if args.model_type == "intentformer":
+            log_str += f" | Goal Loss: {val_metrics['loss_goal']:.4f} | CosSim: {val_metrics['goal_cos_sim']:.4f}"
+        print(log_str, flush=True)
+
+        checkpoint_state = build_checkpoint_state(
+            epoch, global_step, args, model, optimizer, scaler, best_val_loss
+        )
+        step_ckpt_path = os.path.join(run_dir, f"checkpoint_step_{global_step}.pt")
+        atomic_torch_save(checkpoint_state, step_ckpt_path)
+        atomic_torch_save(checkpoint_state, os.path.join(run_dir, "latest.pt"))
+
+        if val_loss_lm < best_val_loss:
+            best_val_loss = val_loss_lm
+            checkpoint_state["best_val_loss"] = best_val_loss
+            atomic_torch_save(checkpoint_state, os.path.join(run_dir, "best.pt"))
+            print(f"New best val loss ({best_val_loss:.4f}) -> saved best.pt", flush=True)
+
+        clean_old_step_checkpoints(run_dir, keep_last=args.keep_last_step_ckpts)
+
+        step_metrics = {
+            "epoch": epoch,
+            "global_step": global_step,
+            "val_loss_lm": val_loss_lm,
+            "val_perplexity": val_ppl,
+            "avg_ms_per_step": avg_ms_step,
+            "est_tflops_per_step": est_flops_per_step / 1e12,
+        }
+        if args.model_type == "intentformer":
+            step_metrics["val_loss_goal"] = val_metrics["loss_goal"]
+            step_metrics["val_mse_goal"] = val_metrics["mse_goal"]
+            step_metrics["val_goal_cos_sim"] = val_metrics["goal_cos_sim"]
+
+        metrics_history.append(step_metrics)
+        atomic_json_save(metrics_history, metrics_path)
+        model.train()
+
     stop_requested = False
+    last_saved_step = global_step
     for epoch in range(start_epoch, args.epochs + 1):
         if stop_requested:
             break
@@ -344,8 +483,8 @@ def main():
         optimizer.zero_grad()
 
         for batch_idx, batch in enumerate(dataloaders["train"]):
-            input_ids = batch["input_ids"].to(device)
-            labels = batch["labels"].to(device)
+            input_ids = batch["input_ids"].to(device, non_blocking=True)
+            labels = batch["labels"].to(device, non_blocking=True)
 
             amp_dtype = torch.bfloat16 if args.dtype == "bfloat16" else torch.float16
             with torch.amp.autocast(device_type="cuda", dtype=amp_dtype, enabled=(device.type == "cuda" and args.amp)):
@@ -358,10 +497,6 @@ def main():
                     loss_goal = aux_outputs["goal_loss"]
                     loss = (loss_lm + args.lambda_goal * loss_goal) / accum_steps
                     epoch_loss_goal += loss_goal.item()
-                elif args.model_type == "pooled_prompt":
-                    logits, _ = model(input_ids)
-                    loss_lm = criterion(logits.view(-1, logits.size(-1)), labels.view(-1))
-                    loss = loss_lm / accum_steps
                 else:
                     logits, _ = model(input_ids)
                     loss_lm = criterion(logits.view(-1, logits.size(-1)), labels.view(-1))
@@ -392,77 +527,29 @@ def main():
                 step_t0 = time.perf_counter()
 
                 if args.checkpoint_steps > 0 and global_step % args.checkpoint_steps == 0:
-                    print(f"\n--- Step {global_step}: Running periodic evaluation and saving checkpoint ---")
-                    model.eval()
-                    val_metrics = evaluate(
-                        model, dataloaders["val"], device, args.model_type, args.prompt_len, args.dtype, args.kl_beta
-                    )
-                    val_loss_lm = val_metrics["loss_lm"]
-                    val_ppl = val_metrics["perplexity"]
-                    avg_ms_step = float(np.mean(step_times_ms[-100:])) if step_times_ms else 0.0
-
-                    log_str = (
-                        f"Step {global_step} Validation | LM Loss: {val_loss_lm:.4f} | "
-                        f"PPL: {val_ppl:.2f} | ms/step: {avg_ms_step:.1f}"
-                    )
-                    if args.model_type == "intentformer":
-                        log_str += f" | Goal Loss: {val_metrics['loss_goal']:.4f} | CosSim: {val_metrics['goal_cos_sim']:.4f}"
-                    print(log_str)
-
-                    checkpoint_state = {
-                        "epoch": epoch,
-                        "global_step": global_step,
-                        "config": vars(args),
-                        "model_state_dict": (model.module if isinstance(model, nn.DataParallel) else model).state_dict(),
-                        "optimizer_state_dict": optimizer.state_dict(),
-                        "scaler_state_dict": scaler.state_dict(),
-                        "best_val_loss": best_val_loss,
-                        "rng_state": torch.get_rng_state(),
-                    }
-                    if torch.cuda.is_available():
-                        checkpoint_state["cuda_rng_state"] = torch.cuda.get_rng_state_all()
-
-                    step_ckpt_path = os.path.join(run_dir, f"checkpoint_step_{global_step}.pt")
-                    torch.save(checkpoint_state, step_ckpt_path)
-
-                    if val_loss_lm < best_val_loss:
-                        best_val_loss = val_loss_lm
-                        checkpoint_state["best_val_loss"] = best_val_loss
-                        torch.save(checkpoint_state, os.path.join(run_dir, "best.pt"))
-
-                    step_metrics = {
-                        "epoch": epoch,
-                        "global_step": global_step,
-                        "val_loss_lm": val_loss_lm,
-                        "val_perplexity": val_ppl,
-                        "avg_ms_per_step": avg_ms_step,
-                        "est_tflops_per_step": est_flops_per_step / 1e12,
-                    }
-                    if args.model_type == "intentformer":
-                        step_metrics["val_loss_goal"] = val_metrics["loss_goal"]
-                        step_metrics["val_mse_goal"] = val_metrics["mse_goal"]
-                        step_metrics["val_goal_cos_sim"] = val_metrics["goal_cos_sim"]
-
-                    metrics_history.append(step_metrics)
-                    with open(metrics_path, "w") as f:
-                        json.dump(metrics_history, f, indent=4)
-
-                    model.train()
+                    _run_periodic_save(epoch, step_times_ms)
+                    last_saved_step = global_step
 
                 if args.max_steps > 0 and global_step >= args.max_steps:
-                    print(f"Reached max_steps={args.max_steps}. Stopping training cleanly.")
+                    if last_saved_step != global_step:
+                        _run_periodic_save(epoch, step_times_ms)
+                        last_saved_step = global_step
+                    print(f"Reached max_steps={args.max_steps}. Saved final checkpoint and exiting cleanly.")
                     stop_requested = True
                     break
 
             if batch_idx % 100 == 0:
                 unscaled_loss_val = loss.item() * accum_steps
-                log_str = f"Batch {batch_idx}/{len(dataloaders['train'])} | LM Loss: {loss_lm.item():.4f}"
+                log_str = f"Batch {batch_idx}/{len(dataloaders['train'])} | Step {global_step} | LM Loss: {loss_lm.item():.4f}"
                 if args.model_type == "intentformer":
-                    log_str += f" | Goal Loss: {loss_goal.item():.4f} | Total Loss: {unscaled_loss_val:.4f}"
-                print(log_str)
+                    log_str += f" | Goal Loss: {loss_goal.item():.4f} | Total: {unscaled_loss_val:.4f}"
+                print(log_str, flush=True)
 
         if hasattr(dataloaders["train"].dataset, "start_sample_offset"):
             dataloaders["train"].dataset.start_sample_offset = 0
+
+        if stop_requested:
+            break
 
         avg_train_loss_lm = epoch_loss_lm / max(1, epoch_batches)
         train_ppl = math.exp(min(avg_train_loss_lm, 100))
@@ -490,30 +577,19 @@ def main():
             epoch_metrics["val_goal_cos_sim"] = val_metrics["goal_cos_sim"]
 
         metrics_history.append(epoch_metrics)
-        with open(metrics_path, "w") as f:
-            json.dump(metrics_history, f, indent=4)
+        atomic_json_save(metrics_history, metrics_path)
 
-        checkpoint_state = {
-            "epoch": epoch,
-            "global_step": global_step,
-            "config": vars(args),
-            "model_state_dict": (model.module if isinstance(model, nn.DataParallel) else model).state_dict(),
-            "optimizer_state_dict": optimizer.state_dict(),
-            "scaler_state_dict": scaler.state_dict(),
-            "best_val_loss": best_val_loss,
-            "rng_state": torch.get_rng_state(),
-        }
-        if torch.cuda.is_available():
-            checkpoint_state["cuda_rng_state"] = torch.cuda.get_rng_state_all()
-
-        torch.save(checkpoint_state, os.path.join(run_dir, "latest.pt"))
-        torch.save(checkpoint_state, os.path.join(run_dir, f"epoch_{epoch}.pt"))
+        checkpoint_state = build_checkpoint_state(
+            epoch, global_step, args, model, optimizer, scaler, best_val_loss
+        )
+        atomic_torch_save(checkpoint_state, os.path.join(run_dir, "latest.pt"))
+        atomic_torch_save(checkpoint_state, os.path.join(run_dir, f"epoch_{epoch}.pt"))
         clean_old_checkpoints(run_dir, epoch)
 
         if val_loss_lm < best_val_loss:
             best_val_loss = val_loss_lm
             checkpoint_state["best_val_loss"] = best_val_loss
-            torch.save(checkpoint_state, os.path.join(run_dir, "best.pt"))
+            atomic_torch_save(checkpoint_state, os.path.join(run_dir, "best.pt"))
             print(f"New best validation loss ({best_val_loss:.4f})! Saved best.pt")
 
 
